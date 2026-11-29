@@ -36,8 +36,15 @@
 #include <string.h>
 #include "b32_wrapper.h"
 
-// Set to true by the stdin thread to abort the current synthesis callback.
-static volatile bool g_cancel = false;
+// Cancels are counted, not flagged. The stdin thread bumps g_cancel_seq for every
+// CANCEL it reads and stamps each SPEAK with the count at the moment it was read; an
+// utterance is cancelled once the count has moved past its stamp. A plain flag that
+// the main thread cleared when it picked a SPEAK up lost any CANCEL read between the
+// two (speak, then cancel right behind it: the whole utterance was synthesized and
+// our parent had to read and discard all of it before its next one could start).
+static volatile LONG g_cancel_seq = 0;
+// The stamp of the utterance being synthesized. Main thread only.
+static LONG g_speaking_seq = 0;
 // Set to true when the helper should exit cleanly.
 static volatile bool g_quit = false;
 
@@ -50,6 +57,7 @@ struct PendingCmd {
     uint32_t text_len;
     float    rate_mult;
     float    gain;
+    LONG     cancel_seq;
     bool     valid;
 };
 
@@ -62,7 +70,7 @@ static HANDLE            g_cmd_event;
 
 static bool audio_cb(char* data, long size, void* /*user*/)
 {
-    if (g_cancel) return false;
+    if (g_cancel_seq != g_speaking_seq) return false;
     // A zero length chunk on stdout means end-of-utterance to our parent; never let
     // an empty audio block (e.g. from sonic buffering) masquerade as that sentinel.
     if (size <= 0) return true;
@@ -71,7 +79,7 @@ static bool audio_cb(char* data, long size, void* /*user*/)
     if (fwrite(&len, sizeof(uint32_t), 1, stdout) != 1) return false;
     if (fwrite(data, 1, (size_t)size, stdout) != (size_t)size) return false;
     fflush(stdout);
-    return !g_cancel;
+    return g_cancel_seq == g_speaking_seq;
 }
 
 // Reads exactly `n` bytes from `fp` into `buf`.  Returns false on short read.
@@ -104,14 +112,15 @@ static DWORD WINAPI stdin_reader(LPVOID /*unused*/)
 
         if (text_len == 0xFFFFFFFFu) {
             g_quit   = true;
-            g_cancel = true;
+            InterlockedIncrement(&g_cancel_seq);
             SetEvent(g_cmd_event);
             return 0;
         }
 
         if (text_len == 0) {
-            // Cancel: abort whatever synthesis is currently running.
-            g_cancel = true;
+            // Cancel: abort whatever synthesis is currently running, and any
+            // SPEAK already read but not yet started.
+            InterlockedIncrement(&g_cancel_seq);
             continue;
         }
 
@@ -141,6 +150,7 @@ static DWORD WINAPI stdin_reader(LPVOID /*unused*/)
         g_pending.text_len = text_len;
         g_pending.rate_mult = params[0];
         g_pending.gain     = params[1];
+        g_pending.cancel_seq = g_cancel_seq;
         g_pending.valid    = true;
         LeaveCriticalSection(&g_pending_cs);
 
@@ -202,9 +212,10 @@ int main(int argc, const char** argv)
 
         if (!cmd.valid) continue;
 
-        g_cancel = false;
+        g_speaking_seq = cmd.cancel_seq;
         bst_set_output_gain(state, cmd.gain);
-        bst_speak_async(state, audio_cb, nullptr, cmd.text, -1, 0, cmd.rate_mult, 0);
+        // Cancelled before it began: skip the synthesis, but still answer below.
+        if (g_cancel_seq == g_speaking_seq) bst_speak_async(state, audio_cb, nullptr, cmd.text, -1, 0, cmd.rate_mult, 0);
         delete[] cmd.text;
 
         // Always emit end-of-utterance sentinel, even if cancelled.
