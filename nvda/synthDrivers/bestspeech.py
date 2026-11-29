@@ -152,11 +152,19 @@ def _patchVoicePanelLanguageRefresh():
 			return
 		origCall = changerCls.__call__
 		def patchedCall(self, evt):
-			origCall(self, evt)
+			driver = getattr(self, "driver", None)
+			ours = getattr(getattr(self, "setting", None), "id", None) == "bstlanguage" and getattr(driver, "name", None) == "bestspeech"
+			# Tell the driver this change comes from the dialog, which saves or
+			# discards everything itself when it closes; see _set_bstlanguage.
+			if ours:
+				driver._dialogChange = True
 			try:
-				if getattr(getattr(self, "setting", None), "id", None) != "bstlanguage":
-					return
-				if getattr(getattr(self, "driver", None), "name", None) != "bestspeech":
+				origCall(self, evt)
+			finally:
+				if ours:
+					driver._dialogChange = False
+			try:
+				if not ours:
 					return
 				updateFn = getattr(getattr(self, "container", None), "updateDriverSettings", None)
 				if callable(updateFn):
@@ -436,6 +444,10 @@ class SynthDriver(SynthDriver):
 		# Suppressed until loadSettings completes, so the profile of the previously used
 		# language can't be clobbered with construction defaults during startup restore.
 		self._suppressProfileSnapshot = True
+		# Set while NVDA is loading settings into us, and while the settings dialog
+		# is changing the language; see _set_bstlanguage.
+		self._loadingSettings = False
+		self._dialogChange = False
 		self._languageProfiles = {}
 		try:
 			with open(_profilePath(), "r", encoding="utf-8") as f:
@@ -589,7 +601,11 @@ class SynthDriver(SynthDriver):
 
 	def loadSettings(self, onlyChanged = False):
 		# We can probably remove this in a bit, we override this to make sure people's excitation setting doesn't break across addon versions.
-		super().loadSettings(onlyChanged)
+		self._loadingSettings = True
+		try:
+			super().loadSettings(onlyChanged)
+		finally:
+			self._loadingSettings = False
 		if self.excitation == "0": self.excitation = "3"
 		self._suppressProfileSnapshot = False
 
@@ -721,6 +737,21 @@ class SynthDriver(SynthDriver):
 			self._snapshotProfile()
 		self._bstLanguage = vl
 		self._applyProfile(vl)
+		# Applying a profile changes voice, rate, pitch, volume and more, but NVDA's
+		# settings ring writes only the one key it changed (the language) to config.
+		# The other language's values stayed there, and the next thing to reload
+		# settings (Cancel in the Speech settings, any configuration profile switch)
+		# put them onto this language, from where they were saved as its profile.
+		# NVDA handles the same problem for voice by saving everything after a voice
+		# change made from the ring; do likewise. Not while NVDA is loading settings
+		# into us (config is the source then), and not for a change made in the
+		# settings dialog, which must stay undoable by its Cancel button and saves
+		# everything itself on OK.
+		if not (self._loadingSettings or self._dialogChange or self._suppressProfileSnapshot):
+			try:
+				self.saveSettings()
+			except Exception:
+				log.debug("bestspeech: could not save settings after language change", exc_info=True)
 		# The synth settings ring builds its list of settings once per synth load, so
 		# without a poke it keeps offering settings the new language just hid (e.g.
 		# headsize on a v2 language). The dialog reads supportedSettings fresh and is
