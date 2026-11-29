@@ -14,6 +14,7 @@ from autoSettingsUtils.driverSetting import DriverSetting, BooleanDriverSetting,
 from autoSettingsUtils.utils import StringParameterInfo
 from . import _bst_numbers
 import re
+import inspect
 import time
 import queue
 import threading
@@ -529,6 +530,8 @@ class SynthDriver(SynthDriver):
 		self.canceled = False
 		# Counts cancels; see cancel and _Utterance.
 		self._cancelGen = 0
+		# Which signature this NVDA's WavePlayer.feed has; see _feed.
+		self._feedTakesSize = None
 		self.speaking = False
 
 	# How many engines stay loaded at once. Automatic language switching only juggles a
@@ -1156,10 +1159,28 @@ class SynthDriver(SynthDriver):
 			callback()
 
 	def _feed(self, player, data, size, onDone=None):
+		# WavePlayer.feed has had two shapes. Current NVDA takes (data, size, onDone)
+		# and accepts a pointer as data; older releases this addon's manifest still
+		# admits (2021.1 for one) took (data, onDone) and bytes only. Called the new
+		# way there, the size landed in onDone and a callback given by keyword raised
+		# TypeError, so nothing was ever spoken. Ask the player which it is, once.
+		if self._feedTakesSize is None:
+			try:
+				self._feedTakesSize = "size" in inspect.signature(player.feed).parameters
+			except (TypeError, ValueError):
+				self._feedTakesSize = True
+		if self._feedTakesSize:
+			if onDone is not None:
+				player.feed(data, size, onDone=onDone)
+			else:
+				player.feed(data, size)
+			return
+		if not isinstance(data, (bytes, bytearray)):
+			data = ctypes.string_at(data, size)
 		if onDone is not None:
-			player.feed(data, size, onDone=onDone)
+			player.feed(data, onDone=onDone)
 		else:
-			player.feed(data, size)
+			player.feed(data)
 
 	def _speakRun(self, engine, text, player, utt):
 		# Synthesizes one run on its engine and feeds the player. Returns True if any
