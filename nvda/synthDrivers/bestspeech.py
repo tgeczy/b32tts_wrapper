@@ -371,6 +371,52 @@ class _Engine:
 			self._dll.bst_free(c_void_p(self.handle))
 			self.handle = None
 
+class _Utterance:
+	"""What NVDA is still owed for one utterance: each of its indexes once, in order, and
+	then a single done.
+
+	NVDA registers an utterance's indexes before it calls speak() and holds back all
+	further speech until the last of them arrives, so an index that never comes leaves
+	NVDA silent until the next key press. Every path out of an utterance therefore goes
+	through this ledger: the normal one (reports arrive from the audio player as
+	playback reaches them), the ones that make no audio (reported directly, since a
+	player that isn't playing never calls back), and a fault part way (whatever is still
+	owed is reported at once). Once the utterance is cancelled nothing more is reported,
+	since NVDA has already forgotten it.
+	"""
+
+	def __init__(self, driver, gen, indexes):
+		self._driver = driver
+		self._gen = gen
+		self._owed = list(indexes)
+		self._finished = False
+		# Reports come from the speech thread and from the audio player's own thread.
+		self._lock = threading.Lock()
+
+	def cancelled(self):
+		return self._gen != self._driver._cancelGen
+
+	def report(self, indexes):
+		"""Reports these indexes, along with any owed ones that come before them."""
+		with self._lock:
+			for index in indexes:
+				if self.cancelled() or index not in self._owed:
+					continue
+				upTo = self._owed.index(index) + 1
+				due, self._owed = self._owed[:upTo], self._owed[upTo:]
+				for i in due:
+					synthIndexReached.notify(synth=self._driver, index=i)
+
+	def finish(self):
+		"""Reports everything still owed, then done. Safe to call more than once."""
+		self.report(list(self._owed))
+		with self._lock:
+			if self._finished or self.cancelled():
+				return
+			self._finished = True
+		log.debug("BSTDBG done")
+		synthDoneSpeaking.notify(synth=self._driver)
+
 class SynthDriver(SynthDriver):
 	name = 'bestspeech'
 	description = 'Bestspeech'
@@ -481,6 +527,9 @@ class SynthDriver(SynthDriver):
 		self._phrasePrediction = True
 		self.table = str.maketrans("\u2019", "'")
 		self.canceled = False
+		# Counts cancels; see cancel and _Utterance.
+		self._cancelGen = 0
+		self.speaking = False
 
 	# How many engines stay loaded at once. Automatic language switching only juggles a
 	# couple of languages in practice, and each one held open costs a loaded dll or a
@@ -888,6 +937,20 @@ class SynthDriver(SynthDriver):
 		return max(minPitch, min(maxPitch, value))
 
 	def speak(self, speechSequence):
+		# Stamped with the cancel count as of now, on NVDA's thread: a cancel that
+		# arrives any time after this line cancels this utterance, even if the speech
+		# thread has already picked it up (see cancel).
+		gen = self._cancelGen
+		try:
+			batch = self._buildBatch(speechSequence)
+		except Exception:
+			# NVDA has already registered this utterance's indexes and is waiting for
+			# them, so whatever went wrong preparing the text, they still get reported.
+			log.error("bestspeech: could not prepare an utterance", exc_info=True)
+			batch = [(self._bstLanguage, None, [item.index for item in speechSequence if isinstance(item, IndexCommand)])]
+		_execWhenDone(self._speakBg, batch, gen, mustBeAsync=True)
+
+	def _buildBatch(self, speechSequence):
 		# Automatic language switching hands us LangChangeCommands part way through the
 		# sequence. Split it into runs of a single engine language; each run is built and
 		# synthesized on its own engine, in order, by the background thread.
@@ -911,7 +974,7 @@ class SynthDriver(SynthDriver):
 		for runLang, runItems in runs:
 			text, idx, charMode = self._buildRun(runLang, runItems, charMode)
 			batch.append((runLang, text, idx))
-		_execWhenDone(self._speakBg, batch, mustBeAsync=True)
+		return batch
 
 	def _buildRun(self, langId, items, charMode=False):
 		# Turns one single-language run of a speech sequence into the text to hand that
@@ -1014,72 +1077,134 @@ class SynthDriver(SynthDriver):
 			mult *= speed
 		return max(0.3, min(8.0, mult))
 
-	def _speakBg(self, batch):
+	def _speakBg(self, batch, gen=None):
+		if gen is None:
+			gen = self._cancelGen
+		utt = _Utterance(self, gen, [index for langId, text, idx in batch for index in idx])
+		if utt.cancelled():
+			return
+		self.speaking = True
+		try:
+			self._speakUtterance(batch, utt)
+		except Exception:
+			# A player that can't open, an engine fault, a helper gone for good: say so
+			# in the log and settle up with NVDA, or it waits for these indexes forever.
+			log.error("bestspeech: utterance failed part way", exc_info=True)
+			utt.finish()
+		finally:
+			if utt.cancelled():
+				# NVDA stopped the players on its own thread, but a block this thread
+				# had already decided to feed may have landed after that stop; audio
+				# fed to a stopped player plays. Stop again from here, after our last
+				# feed, so no scrap of a cancelled utterance is left to be heard.
+				self._stopPlayers()
+
+	def _speakUtterance(self, batch, utt):
 		# Speaks the runs of one utterance back to back. Runs can land on engines with
 		# different sample rates (the classic engine is 11025 hz, the v2 dlls 10800), so
 		# each rate has its own player and the previous one is drained before the next
 		# starts, or the two halves of the sentence would play over each other.
-		self.speaking = True
 		# As a dirty hack to make indent nav beeps mostly work, indicate that we've reached the first index immedietly.
 		if sum(len(idx) for langId, text, idx in batch) > 1:
 			for langId, text, idx in batch:
 				if idx:
-					synthIndexReached.notify(synth=self, index=idx.pop(0))
+					utt.report(idx[:1])
 					break
 		player = None
+		# Whether this utterance has put audio on the current player. A report is only
+		# handed to a player that has: one that isn't playing never calls back.
+		fed = False
 		pendingIdx = []
 		for langId, text, idx in batch:
-			if not self.speaking: return
+			if utt.cancelled(): return
 			pendingIdx.extend(idx)
 			if text is None: continue
 			engine = self._getEngine(langId)
 			if engine is None: continue
 			# Starting an engine can take long enough for a cancel to land during it.
-			if not self.speaking: return
+			if utt.cancelled(): return
 			nextPlayer = self._getPlayer(engine.sampleRate)
 			if player is not None and nextPlayer is not player:
 				player.idle()
+				# So can waiting out the previous player.
+				if utt.cancelled(): return
+				fed = False
 			player = nextPlayer
-			if engine.outOfProcess:
-				self._speakRun_helper(engine, text, player)
-			else:
-				self._speakRun_dll(engine, text, player)
-			if not self.speaking: return
+			if self._speakRun(engine, text, player, utt):
+				fed = True
+			if utt.cancelled(): return
 			if pendingIdx:
-				player.feed(b"", 0, onDone=lambda idx=pendingIdx: self._notifyIndexes(idx))
+				self._whenPlayed(player, fed, lambda idx=pendingIdx: utt.report(idx))
 				pendingIdx = []
 		if player is None:
 			# Nothing could be synthesized, but NVDA still has to hear that we're done.
-			self.done(pendingIdx)
+			utt.finish()
 			return
-		player.feed(b"", 0, onDone=lambda idx=pendingIdx: self.done(idx))
+		self._whenPlayed(player, fed, utt.finish)
 		player.idle()
 		log.debug("BSTDBG speakBg idle done")
 
-	def _speakRun_dll(self, engine, text, player):
+	def _whenPlayed(self, player, fed, callback):
+		# Calls back when playback reaches this point: through the player if this
+		# utterance has audio on it, directly if it has none. A zero length feed to a
+		# player that isn't playing only parks the callback (NVDA's wasapi.cpp fires
+		# them from a playing stream alone), and almost every utterance starts on a
+		# stopped one, so an utterance that produced no audio would never report.
+		if fed:
+			self._feed(player, b"", 0, onDone=callback)
+		else:
+			callback()
+
+	def _feed(self, player, data, size, onDone=None):
+		if onDone is not None:
+			player.feed(data, size, onDone=onDone)
+		else:
+			player.feed(data, size)
+
+	def _speakRun(self, engine, text, player, utt):
+		# Synthesizes one run on its engine and feeds the player. Returns True if any
+		# audio was fed.
+		if engine.outOfProcess:
+			return self._speakRun_helper(engine, text, player, utt)
+		return self._speakRun_dll(engine, text, player, utt)
+
+	def _speakRun_dll(self, engine, text, player, utt):
+		fed = [False]
+		fault = []
 		@bst_async_callback
 		def on_audio(data, size, user):
-			if not self.speaking: return False
-			player.feed(data, size)
+			if utt.cancelled(): return False
+			# An exception can't cross the engine's stack; carry it out by hand.
+			try:
+				if size > 0:
+					self._feed(player, data, size)
+					fed[0] = True
+			except Exception as e:
+				fault.append(e)
+				return False
 			return True
 		txt = text.translate(self.table).encode(engine.encoding, 'replace')
 		self.dll.bst_set_output_gain(c_void_p(engine.handle), c_float(self._volumeGainFactor(engine.langId)))
 		self.dll.bst_speak_async(engine.handle, on_audio, None, txt, -1, 0, c_float(self._rateMultiplier(engine.langId)), 0)
+		if fault:
+			raise fault[0]
+		return fed[0]
 
-	def _speakRun_helper(self, engine, text, player):
+	def _speakRun_helper(self, engine, text, player, utt):
 		# Restart the helper if it died unexpectedly, or if an earlier restart failed
 		# and left none (that engine stays silent until a restart succeeds).
 		helper = engine.helper
 		if (helper is None or helper.poll() is not None) and not engine.restartHelper():
-			return
+			return False
 		txt = text.translate(self.table).encode(engine.encoding, 'replace')
 		rate_mult = self._rateMultiplier(engine.langId)
 		gain = self._volumeGainFactor(engine.langId)
 		log.debug(f"BSTDBG speakBg start lang={engine.langId} len={len(txt)} mult={rate_mult}")
 		if not engine.sendSpeak(txt, rate_mult, gain):
-			return
+			return False
 		# Read audio chunks until end-of-utterance sentinel (chunk_len == 0).
 		fed = discarded = 0
+		fault = None
 		while True:
 			hdr = engine.readExact(4)
 			if hdr is None:
@@ -1092,21 +1217,21 @@ class SynthDriver(SynthDriver):
 			if chunk is None:
 				log.debug("BSTDBG speakBg helper eof mid-chunk")
 				break
-			if self.speaking:
-				player.feed(chunk, len(chunk))
-				fed += len(chunk)
+			if fault is None and not utt.cancelled():
+				# If the player fails, keep reading to the sentinel regardless: audio
+				# left in the pipe would be taken for the next utterance's.
+				try:
+					self._feed(player, chunk, len(chunk))
+					fed += len(chunk)
+				except Exception as e:
+					fault = e
+					engine.cancel()
 			else:
 				discarded += len(chunk)
-		log.debug(f"BSTDBG speakBg sentinel fed={fed} discarded={discarded} speaking={self.speaking}")
-
-	def _notifyIndexes(self, idx):
-		for i in idx:
-			synthIndexReached.notify(synth=self, index=i)
-
-	def done(self, idx):
-		log.debug(f"BSTDBG done idx={idx}")
-		self._notifyIndexes(idx)
-		synthDoneSpeaking.notify(synth=self)
+		log.debug(f"BSTDBG speakBg sentinel fed={fed} discarded={discarded} cancelled={utt.cancelled()}")
+		if fault is not None:
+			raise fault
+		return fed > 0
 
 	def _stopEngines(self):
 		with self._enginesLock:
@@ -1136,16 +1261,37 @@ class SynthDriver(SynthDriver):
 				pass
 		self._players.clear()
 
+	def _stopPlayers(self):
+		for player in list(self._players.values()):
+			try:
+				player.stop()
+			except Exception:
+				# NVDA's stop raises when the audio device refuses; that must not turn
+				# a cancel (or the terminate that calls it) into an exception.
+				log.debug("bestspeech: could not stop a player", exc_info=True)
+
 	def cancel(self):
 		log.debug("BSTDBG cancel")
+		# Cancels are counted, and every utterance carries the count from when NVDA
+		# handed it over. With a plain flag, an utterance the speech thread had taken
+		# off the queue but not yet started would set the flag back and be spoken in
+		# full after the very cancel meant for it.
+		self._cancelGen += 1
 		self.speaking = False
+		# Drop the utterances still queued. Anything else waiting there (an engine
+		# warmup after a language switch) is put back.
+		kept = []
 		while True:
 			try:
 				item = bgQueue.get_nowait()
 			except queue.Empty:
 				break
-		for player in list(self._players.values()):
-			player.stop()
+			bgQueue.task_done()
+			if item[0] != self._speakBg:
+				kept.append(item)
+		for item in kept:
+			bgQueue.put(item)
+		self._stopPlayers()
 		# Any loaded engine could be the one mid-utterance; the cancel is cheap and a
 		# no-op for the idle ones.
 		for engine in self._loadedEngines():
