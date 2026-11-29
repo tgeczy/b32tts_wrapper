@@ -18,6 +18,7 @@ from autoSettingsUtils.driverSetting import DriverSetting, BooleanDriverSetting,
 from autoSettingsUtils.utils import StringParameterInfo
 from . import _bst_numbers
 import re
+import unicodedata
 import inspect
 import time
 import queue
@@ -118,6 +119,82 @@ _isContractions = frozenset((
 	"he", "she", "it", "that", "what", "who", "where", "there", "here", "how",
 	"when", "why", "this", "everyone", "everything", "nobody", "nothing", "someone", "something",
 ))
+
+# The Windows codepage each engine's frontend reads its text in. The classic engine is
+# handed those bytes by us; the v2 dlls are handed utf-8 and convert for themselves (the
+# 2006 builds inside Say_TTS, the 2005 builds in the wrapper), with Windows' best-fit
+# mapping. Keyed by the language part of the id (the first three letters of "rus" or
+# of a dated build such as "rus_200509"); 1252 for all the rest, classic included.
+_engineCodepages = {"pol": 1250, "rus": 1251, "gre": 1253, "heb": 1255, "jpn": 932}
+
+_fitCache = {}
+_kernel32 = None
+
+def _bestFit(ch, codepage):
+	# The bytes Windows' best-fit conversion gives for one character, or None if the
+	# codepage has nothing for it. This is the same conversion the v2 dlls apply.
+	global _kernel32
+	if _kernel32 is None:
+		_kernel32 = ctypes.WinDLL("kernel32")
+		_kernel32.WideCharToMultiByte.argtypes = (ctypes.c_uint, ctypes.c_uint, c_wchar_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, POINTER(ctypes.c_int))
+		_kernel32.WideCharToMultiByte.restype = ctypes.c_int
+	buf = ctypes.create_string_buffer(8)
+	usedDefault = ctypes.c_int(0)
+	n = _kernel32.WideCharToMultiByte(codepage, 0, ch, len(ch), buf, 8, None, byref(usedDefault))
+	if n <= 0 or usedDefault.value:
+		return None
+	return buf.raw[:n]
+
+def _fitChar(ch, codepage):
+	# What to send an engine in place of one non-ascii character. A character its
+	# codepage lacks reached the engine as "?", which it treats as the end of a
+	# sentence: a typeset "fi" ligature, a zero-width space or a soft hyphen in the
+	# middle of a word each cost a half second break and a questioning tone.
+	# * Invisible format characters (zero-width space and joiners, soft hyphen, word
+	#   joiner, direction marks) are dropped.
+	# * A character the codepage can take, by itself or by Windows' best fit, is kept.
+	# * Otherwise its compatibility form without accents is tried (the "fi" ligature
+	#   becomes f and i).
+	# * Failing all that it becomes a space, which is silent, not a question mark.
+	if unicodedata.category(ch) == "Cf":
+		return ""
+	try:
+		if _bestFit(ch, codepage) is not None:
+			return ch
+		flat = "".join(c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c))
+		if flat and flat != ch and all(_bestFit(c, codepage) is not None for c in flat):
+			return flat
+		return " "
+	except Exception:
+		return ch
+
+def _fitText(text, langId):
+	if text.isascii():
+		return text
+	codepage = _engineCodepages.get(langId.partition("_")[0], 1252)
+	out = []
+	for ch in text:
+		if ch < "\x80":
+			out.append(ch)
+			continue
+		fit = _fitCache.get((codepage, ch))
+		if fit is None:
+			if len(_fitCache) > 8192:
+				_fitCache.clear()
+			fit = _fitCache[(codepage, ch)] = _fitChar(ch, codepage)
+		out.append(fit)
+	return "".join(out)
+
+def _encodeFor(engine, text):
+	# The bytes to hand an engine. The classic engine takes its codepage directly, so
+	# best-fit is applied here, the same way the v2 dlls apply it to themselves.
+	text = _fitText(text, engine.langId)
+	if engine.encoding == "utf-8":
+		return text.encode("utf-8", "replace")
+	try:
+		return b"".join(c.encode("ascii") if c < "\x80" else (_bestFit(c, 1252) or b" ") for c in text)
+	except Exception:
+		return text.encode(engine.encoding, "replace")
 
 def _profilePath():
 	try:
@@ -1358,7 +1435,7 @@ class SynthDriver(SynthDriver):
 				fault.append(e)
 				return False
 			return True
-		txt = text.translate(self.table).encode(engine.encoding, 'replace')
+		txt = _encodeFor(engine, text.translate(self.table))
 		self.dll.bst_set_output_gain(c_void_p(engine.handle), c_float(self._volumeGainFactor(engine.langId)))
 		self.dll.bst_speak_async(engine.handle, on_audio, None, txt, -1, 0, c_float(self._rateMultiplier(engine.langId)), 0)
 		if fault:
@@ -1371,7 +1448,7 @@ class SynthDriver(SynthDriver):
 		helper = engine.helper
 		if (helper is None or helper.poll() is not None) and not engine.restartHelper():
 			return False
-		txt = text.translate(self.table).encode(engine.encoding, 'replace')
+		txt = _encodeFor(engine, text.translate(self.table))
 		rate_mult = self._rateMultiplier(engine.langId)
 		gain = self._volumeGainFactor(engine.langId)
 		log.debug(f"BSTDBG speakBg start lang={engine.langId} len={len(txt)} mult={rate_mult}")
