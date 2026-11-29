@@ -5,6 +5,10 @@ import subprocess
 from collections import OrderedDict
 from synthDriverHandler import SynthDriver, synthIndexReached, synthDoneSpeaking, VoiceInfo
 from speech.commands import IndexCommand, PitchCommand, CharacterModeCommand, LangChangeCommand
+try:
+	from speech.commands import BreakCommand
+except ImportError:
+	BreakCommand = None
 import ctypes
 from ctypes import c_char_p, c_void_p, c_long, c_float, c_wchar_p, byref, POINTER, CFUNCTYPE
 import nvwave
@@ -457,7 +461,7 @@ class SynthDriver(SynthDriver):
 			return self._allSupportedSettings
 		return tuple(s for s in self._allSupportedSettings if s.id not in dead)
 	supportedNotifications = {synthIndexReached, synthDoneSpeaking}
-	supportedCommands = {PitchCommand, CharacterModeCommand, IndexCommand, LangChangeCommand}
+	supportedCommands = {PitchCommand, CharacterModeCommand, IndexCommand, LangChangeCommand} | ({BreakCommand} if BreakCommand else set())
 
 	@classmethod
 	def check(cls):
@@ -969,12 +973,27 @@ class SynthDriver(SynthDriver):
 						items = []
 					langId = newLangId
 				continue
+			if BreakCommand is not None and isinstance(item, BreakCommand):
+				# A pause of a given length, e.g. the wait NVDA puts between a
+				# character and its delayed description ("a", one second, "alfa"). The
+				# engines have no command for it, so the text is split here and the
+				# speech thread plays silence between the two halves. It used to be
+				# dropped, which ran the two together.
+				if items:
+					runs.append((langId, items))
+					items = []
+				runs.append((None, item.time))
+				continue
 			items.append(item)
 		if items or not runs:
 			runs.append((langId, items))
 		batch = []
 		charMode = False
 		for runLang, runItems in runs:
+			if runLang is None:
+				# A pause; its "text" is the length in milliseconds.
+				batch.append((None, runItems, []))
+				continue
 			text, idx, charMode = self._buildRun(runLang, runItems, charMode)
 			batch.append((runLang, text, idx))
 		return batch
@@ -1120,6 +1139,15 @@ class SynthDriver(SynthDriver):
 		pendingIdx = []
 		for langId, text, idx in batch:
 			if utt.cancelled(): return
+			if langId is None:
+				# A pause. One before any speech goes on the selected language's player.
+				if player is None:
+					engine = self._getEngine(self._bstLanguage)
+					if engine is not None:
+						player = self._getPlayer(engine.sampleRate)
+				if player is not None and self._feedSilence(player, text, utt):
+					fed = True
+				continue
 			pendingIdx.extend(idx)
 			if text is None: continue
 			engine = self._getEngine(langId)
@@ -1157,6 +1185,24 @@ class SynthDriver(SynthDriver):
 			self._feed(player, b"", 0, onDone=callback)
 		else:
 			callback()
+
+	def _feedSilence(self, player, ms, utt):
+		# Plays a pause of the given length. Fed a tenth of a second at a time, since
+		# feed blocks while the player's buffer is full and a cancel should cut a long
+		# pause short. Returns True if any was fed.
+		rate = next((r for r, p in self._players.items() if p is player), 11025)
+		try:
+			remaining = int(rate * max(0, int(ms)) / 1000) * 2
+		except (TypeError, ValueError):
+			return False
+		piece = bytes(rate // 10 * 2)
+		fed = False
+		while remaining > 0 and not utt.cancelled():
+			block = piece if remaining >= len(piece) else piece[:remaining]
+			self._feed(player, block, len(block))
+			remaining -= len(block)
+			fed = True
+		return fed
 
 	def _feed(self, player, data, size, onDone=None):
 		# WavePlayer.feed has had two shapes. Current NVDA takes (data, size, onDone)
