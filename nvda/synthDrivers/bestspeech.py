@@ -183,30 +183,41 @@ def _patchVoicePanelLanguageRefresh():
 
 # The BGThread from espeak
 class BgThread(threading.Thread):
-	def __init__(self):
+	def __init__(self, tasks):
 		super().__init__(name=f"{self.__class__.__module__}.{self.__class__.__qualname__}")
 		self.daemon = True
+		# Each driver instance's thread reads its own queue. The queue used to be one
+		# module global that every new instance replaced; a thread already waiting on
+		# the old object never saw the new one, so when two instances overlapped (NVDA
+		# drops an instance whose settings fail to load without terminating it) the
+		# stop marker went to the wrong thread and terminate joined one that nothing
+		# would ever wake, freezing NVDA.
+		self._tasks = tasks
 
 	def run(self):
+		tasks = self._tasks
 		while True:
-			func, args, kwargs = bgQueue.get()
+			func, args, kwargs = tasks.get()
 			if not func:
+				tasks.task_done()
 				break
 			try:
 				func(*args, **kwargs)
 			except:  # noqa: E722
 				log.error("Error running function from queue", exc_info=True)
-			bgQueue.task_done()
+			tasks.task_done()
 
-
-def _execWhenDone(func, *args, mustBeAsync=False, **kwargs):
-	global bgQueue
-	if mustBeAsync or bgQueue.unfinished_tasks != 0:
-		# Either this operation must be asynchronous or There is still an operation in progress.
-		# Therefore, run this asynchronously in the background thread.
-		bgQueue.put((func, args, kwargs))
-	else:
-		func(*args, **kwargs)
+# How long a helper may leave a read waiting before it is taken for hung and ended.
+# Synthesis runs many times faster than real time and the helper writes as it goes, so
+# seconds of silence on the pipe mean something is wrong with it.
+_helperReadTimeout = 15.0
+# How long loading the driver waits to learn whether its engine started. Kept well under
+# the ten seconds NVDA's watchdog allows its main thread.
+_startWait = 5.0
+# How long terminate waits for the speech thread before leaving it behind.
+_shutdownWait = 8.0
+# How long a language whose engine failed to start is left alone before trying again.
+_engineRetrySeconds = 30.0
 
 class _Engine:
 	"""One initialized engine, driving a single language dll.
@@ -240,6 +251,8 @@ class _Engine:
 		# mid-command, corrupting the protocol framing, which surfaces as truncated
 		# utterances and speech that queues instead of cancelling.
 		self._lock = threading.Lock()
+		# When the read in progress stops being reasonable; see _watch.
+		self._readDeadline = None
 
 	def open(self):
 		"""Starts the engine, in process if b32_wrapper.dll is usable and through the
@@ -276,7 +289,7 @@ class _Engine:
 		# handshake, or None if the helper could not be started.
 		helperPath = os.path.join(self._basePath, 'b32_helper.exe')
 		try:
-			self.helper = subprocess.Popen(
+			proc = subprocess.Popen(
 				[helperPath, self._dllPath],
 				stdin=subprocess.PIPE,
 				stdout=subprocess.PIPE,
@@ -287,20 +300,65 @@ class _Engine:
 			log.error("bestspeech: could not launch the helper for %s" % self._dllPath, exc_info=True)
 			self.helper = None
 			return None
+		self.helper = proc
+		threading.Thread(target=self._watch, args=(proc,), name="bestspeech helper watchdog", daemon=True).start()
 		hdr = self.readExact(8)
 		if hdr is None:
 			log.error("bestspeech helper died during startup for %s" % self._dllPath)
+			self._discardHelper()
 			return None
 		magic, sampleRate = struct.unpack('<II', hdr)
 		if magic != 0xFFFFFFFE:
 			log.error("bestspeech helper sent unexpected handshake %#x" % magic)
+			self._discardHelper()
 			return None
 		return sampleRate
+
+	def _watch(self, proc):
+		# Ends a helper that has stopped answering. Reads from its pipe have no timeout
+		# of their own, so a helper stuck inside an engine left the speech thread
+		# waiting on it for good: no speech until NVDA was restarted, and a terminate
+		# that could not join the thread. Killing it gives the waiting read its end of
+		# file; the driver then reports the utterance and starts a fresh helper for the
+		# next one. Only time spent waiting on the helper counts, never time spent
+		# feeding the audio player (which blocks while paused).
+		while self.helper is proc and proc.poll() is None:
+			deadline = self._readDeadline
+			if deadline is not None and time.monotonic() > deadline:
+				log.error("bestspeech: the helper for %s stopped responding and was ended" % self._dllPath)
+				try:
+					proc.kill()
+				except Exception:
+					pass
+				return
+			time.sleep(0.25)
+
+	@staticmethod
+	def _closePipes(proc):
+		# Closed by hand: left to the garbage collector, a pipe to a dead helper that
+		# still holds unsent bytes complains into NVDA's log when it is collected.
+		for pipe in (proc.stdin, proc.stdout):
+			try:
+				if pipe is not None:
+					pipe.close()
+			except Exception:
+				pass
+
+	def _discardHelper(self):
+		proc, self.helper = self.helper, None
+		if proc is None:
+			return
+		try:
+			if proc.poll() is None:
+				proc.kill()
+		except Exception:
+			pass
+		self._closePipes(proc)
 
 	def restartHelper(self):
 		"""Brings the helper back after it died unexpectedly. The sample rate is that of
 		the same dll as before, so the player it feeds stays valid."""
-		self.helper = None
+		self._discardHelper()
 		return self._startHelper() is not None
 
 	def sendSpeak(self, txt, rateMultiplier, gain=1.0):
@@ -324,15 +382,19 @@ class _Engine:
 		if helper is None:
 			return None
 		buf = b""
-		while len(buf) < n:
-			try:
-				chunk = helper.stdout.read(n - len(buf))
-			except (OSError, ValueError):
-				return None
-			if not chunk:
-				return None
-			buf += chunk
-		return buf
+		self._readDeadline = time.monotonic() + _helperReadTimeout
+		try:
+			while len(buf) < n:
+				try:
+					chunk = helper.stdout.read(n - len(buf))
+				except (OSError, ValueError):
+					return None
+				if not chunk:
+					return None
+				buf += chunk
+			return buf
+		finally:
+			self._readDeadline = None
 
 	def cancel(self):
 		# Runs on NVDA's main thread while the background thread may be closing or
@@ -357,21 +419,21 @@ class _Engine:
 				pass
 
 	def close(self):
-		if self.helper is not None:
+		proc = self.helper
+		if proc is not None:
 			# QUIT command, then wait for a clean exit.
-			try:
-				with self._lock:
-					self.helper.stdin.write(struct.pack('<I', 0xFFFFFFFF))
-					self.helper.stdin.flush()
-			except OSError:
-				pass
-			try:
-				self.helper.wait(timeout=2)
-			except subprocess.TimeoutExpired:
-				pass
-			if self.helper.poll() is None:
-				self.helper.kill()
-			self.helper = None
+			if proc.poll() is None:
+				try:
+					with self._lock:
+						proc.stdin.write(struct.pack('<I', 0xFFFFFFFF))
+						proc.stdin.flush()
+				except (OSError, ValueError):
+					pass
+				try:
+					proc.wait(timeout=2)
+				except subprocess.TimeoutExpired:
+					pass
+			self._discardHelper()
 		elif self.handle:
 			self._dll.bst_free(c_void_p(self.handle))
 			self.handle = None
@@ -465,7 +527,11 @@ class SynthDriver(SynthDriver):
 
 	@classmethod
 	def check(cls):
-		return True
+		# Something to synthesize with, and something to run it: the wrapper dll (in
+		# process) or the helper (64 bit NVDA).
+		base = os.path.dirname(__file__)
+		present = lambda name: os.path.isfile(os.path.join(base, name))
+		return (present("b32_wrapper.dll") or present("b32_helper.exe")) and any(present(entry[1]) for entry in languages.values())
 
 	def __init__(self):
 		super().__init__()
@@ -479,7 +545,12 @@ class SynthDriver(SynthDriver):
 		# _engines is changed on the background thread (start, eviction) and read on
 		# NVDA's main thread (cancel), so every access goes through this lock.
 		self._enginesLock = threading.Lock()
-		self._badLanguages = set()
+		self._badLanguages = {}
+		# The engine being started right now, which isn't in the cache yet; terminate
+		# needs to reach its helper too.
+		self._startingEngine = None
+		self._engineStarted = threading.Event()
+		self._engineStartOk = False
 		# One player per engine sample rate; the classic engine is 11025 hz and the v2
 		# dlls 10800, and automatic language switching can hit both in one utterance.
 		self._players = {}
@@ -512,9 +583,8 @@ class SynthDriver(SynthDriver):
 			pass
 		except Exception:
 			log.error("Failed to load bestspeech language profiles", exc_info=True)
-		global bgQueue
-		bgQueue = queue.Queue()
-		self.bgThread = BgThread()
+		self._bgQueue = queue.Queue()
+		self.bgThread = BgThread(self._bgQueue)
 		self.bgThread.start()
 		# The engine must be initialized on the background speech thread, never here on
 		# NVDA's main thread: in-process, the classic engine creates its buffer-release
@@ -523,7 +593,7 @@ class SynthDriver(SynthDriver):
 		# dispatched cross-thread by NVDA's own message loop, corrupting engine state
 		# and crashing NVDA (observed on 32-bit NVDA 2025.3). Speech requests queue up
 		# behind this task, so ordering is preserved.
-		_execWhenDone(self._initEngine, mustBeAsync=True)
+		self._queue(self._initEngine)
 		self.rate = 90
 		self.volume = self._paramToPercent(0, minVolume, maxVolume)
 		self.voice = "fred" # This will automatically set all other parameters like pitch, inflection, excitation and more.
@@ -537,6 +607,25 @@ class SynthDriver(SynthDriver):
 		# Which signature this NVDA's WavePlayer.feed has; see _feed.
 		self._feedTakesSize = None
 		self.speaking = False
+		self._awaitFirstEngine()
+
+	def _queue(self, func, *args):
+		# Runs func on the background speech thread, after whatever is queued there.
+		self._bgQueue.put((func, args, {}))
+
+	def _awaitFirstEngine(self):
+		# A driver whose engine cannot start used to load anyway: NVDA believed it had
+		# a synthesizer, said nothing from then on, and saved this one as the user's
+		# choice, so the next start was silent as well. NVDA only falls back to another
+		# synthesizer when loading raises, so wait for the first engine and raise if it
+		# definitely failed (helper blocked or missing, dll missing or broken). The
+		# start itself still runs on the speech thread, for the reason given above. A
+		# start that is merely slow is not treated as a failure: after a bounded wait
+		# loading carries on as it always did.
+		if not self._engineStarted.wait(_startWait) or self._engineStartOk:
+			return
+		self._shutdown()
+		raise RuntimeError("bestspeech: the speech engine could not be started; see the errors logged above")
 
 	# How many engines stay loaded at once. Automatic language switching only juggles a
 	# couple of languages in practice, and each one held open costs a loaded dll or a
@@ -546,9 +635,17 @@ class SynthDriver(SynthDriver):
 	def _initEngine(self):
 		# Warms up the engine and player for the currently selected language so the
 		# first utterance isn't delayed by them.
-		engine = self._getEngine(self._bstLanguage)
-		if engine is not None:
-			self._getPlayer(engine.sampleRate)
+		engine = None
+		try:
+			engine = self._getEngine(self._bstLanguage)
+			if engine is not None:
+				self._getPlayer(engine.sampleRate)
+		finally:
+			# Whether the first engine came up, for _awaitFirstEngine. The player is
+			# not part of the verdict: a device that won't open now may well later.
+			if not self._engineStarted.is_set():
+				self._engineStartOk = engine is not None
+				self._engineStarted.set()
 
 	def _loadWrapper(self):
 		# Loads b32_wrapper.dll for in process synthesis, once. Called from _getEngine
@@ -562,6 +659,7 @@ class SynthDriver(SynthDriver):
 				self.dll.bst_init_w.argtypes = (ctypes.c_wchar_p,)
 				self.dll.bst_init_w.restype = c_void_p
 				self.dll.bst_free.argtypes = (c_void_p,)
+				self.dll.bst_speak_async.argtypes = (c_void_p, bst_async_callback, c_void_p, c_char_p, c_long, c_long, c_float, c_long)
 				self.dll.bst_speak_async.restype = c_void_p
 				self.dll.bst_speak.argtypes = (c_void_p, POINTER(c_long), c_char_p, c_long, c_long, c_float, c_long, ctypes.c_bool)
 				self.dll.bst_speak.restype = c_void_p
@@ -583,14 +681,24 @@ class SynthDriver(SynthDriver):
 			if engine is not None:
 				self._engines.move_to_end(langId)
 				return engine
-		if langId in self._badLanguages:
+		# A language whose engine failed to start is left alone for a while, so a
+		# broken dll isn't reloaded for every utterance, but not for the whole
+		# session: the cause is often passing (an antivirus scan of the helper).
+		failedAt = self._badLanguages.get(langId)
+		if failedAt is not None and time.monotonic() - failedAt < _engineRetrySeconds:
 			return None
 		engine = _Engine(self._basePath, langId, self.dll)
-		if not engine.open():
+		self._startingEngine = engine
+		try:
+			started = engine.open()
+		finally:
+			self._startingEngine = None
+		if not started:
 			engine.close()
-			self._badLanguages.add(langId)
+			self._badLanguages[langId] = time.monotonic()
 			log.error("bestspeech: could not start the %s engine" % langId)
 			return None
+		self._badLanguages.pop(langId, None)
 		evicted = []
 		with self._enginesLock:
 			self._engines[langId] = engine
@@ -823,7 +931,7 @@ class SynthDriver(SynthDriver):
 		# other engine access happens, so we can never load a dll under an in-progress
 		# utterance. The engine we were using stays loaded and is reused if the user (or
 		# automatic language switching) comes back to it.
-		_execWhenDone(self._initEngine, mustBeAsync=True)
+		self._queue(self._initEngine)
 
 	def _get_bstlanguage(self):
 		return self._bstLanguage
@@ -955,7 +1063,7 @@ class SynthDriver(SynthDriver):
 			# them, so whatever went wrong preparing the text, they still get reported.
 			log.error("bestspeech: could not prepare an utterance", exc_info=True)
 			batch = [(self._bstLanguage, None, [item.index for item in speechSequence if isinstance(item, IndexCommand)])]
-		_execWhenDone(self._speakBg, batch, gen, mustBeAsync=True)
+		self._queue(self._speakBg, batch, gen)
 
 	def _buildBatch(self, speechSequence):
 		# Automatic language switching hands us LangChangeCommands part way through the
@@ -1300,27 +1408,52 @@ class SynthDriver(SynthDriver):
 			raise fault
 		return fed > 0
 
-	def _stopEngines(self):
-		with self._enginesLock:
-			engines = list(self._engines.values())
-			self._engines.clear()
-		for engine in engines:
-			engine.close()
-
 	def terminate(self):
+		# NVDA calls terminate with no guard around it when switching synthesizers, so
+		# an exception from here aborts the switch. Nothing below may raise.
 		# Remember this language's parameters for next session before shutting down.
-		if not self._suppressProfileSnapshot:
-			self._snapshotProfile()
-		self.cancel()
-		bgQueue.put((None, None, None))
+		try:
+			if not self._suppressProfileSnapshot:
+				self._snapshotProfile()
+		except Exception:
+			log.error("bestspeech: could not save the language profile", exc_info=True)
+		try:
+			self.cancel()
+		except Exception:
+			log.error("bestspeech: cancel failed during terminate", exc_info=True)
+		self._shutdown()
+
+	def _shutdown(self):
+		# Ends the speech thread, the engines and the players.
+		self._cancelGen += 1
+		self._bgQueue.put((None, None, None))
 		# Kill the helpers before joining the background thread: if an engine ever hangs
 		# mid-utterance, the background thread is blocked reading that helper's stdout,
 		# and joining it first would deadlock NVDA (observed as a lockup when switching
-		# synthesizers). Killing the helper gives that read EOF.
-		for engine in self._loadedEngines():
+		# synthesizers). Killing the helper gives that read EOF. That includes a helper
+		# still starting up, which is not in the cache yet.
+		engines = self._loadedEngines()
+		if self._startingEngine is not None:
+			engines.append(self._startingEngine)
+		for engine in engines:
 			engine.kill()
-		self.bgThread.join()
-		self._stopEngines()
+		# Bounded all the same: better to leave a stuck thread behind than to freeze.
+		self.bgThread.join(_shutdownWait)
+		stuck = self.bgThread.is_alive()
+		if stuck:
+			log.error("bestspeech: the speech thread did not end; leaving it behind")
+		# Whatever the thread started while it wound down is in the cache by now.
+		with self._enginesLock:
+			engines.extend(e for e in self._engines.values() if e not in engines)
+			self._engines.clear()
+		for engine in engines:
+			# An in-process engine can't be freed under a thread still inside it.
+			if stuck and not engine.outOfProcess:
+				continue
+			try:
+				engine.close()
+			except Exception:
+				log.debug("bestspeech: error closing an engine", exc_info=True)
 		for player in list(self._players.values()):
 			try:
 				player.close()
@@ -1350,14 +1483,14 @@ class SynthDriver(SynthDriver):
 		kept = []
 		while True:
 			try:
-				item = bgQueue.get_nowait()
+				item = self._bgQueue.get_nowait()
 			except queue.Empty:
 				break
-			bgQueue.task_done()
+			self._bgQueue.task_done()
 			if item[0] != self._speakBg:
 				kept.append(item)
 		for item in kept:
-			bgQueue.put(item)
+			self._bgQueue.put(item)
 		self._stopPlayers()
 		# Any loaded engine could be the one mid-utterance; the cancel is cheap and a
 		# no-op for the idle ones.
