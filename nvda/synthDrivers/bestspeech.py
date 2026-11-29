@@ -798,6 +798,23 @@ class SynthDriver(SynthDriver):
 		# the classic engine, so pitch values pass through unscaled here.
 		return int(self._pitch * multiplier)
 
+	def _commandPitchValue(self, item):
+		# The pitch a PitchCommand (NVDA's raised pitch for capitals) asks for, as an
+		# engine value. NVDA works the multiplier out by dividing by the configured
+		# pitch, so at pitch 0 percent reading it raises ZeroDivisionError (and the
+		# misspelled except clause that used to sit here turned that into a NameError
+		# out of speak() for every capital letter); the command's offset in percent
+		# is used instead then. The result is held inside the range the pitch setting
+		# itself covers: the multiplier applies to the raw engine value, and on the
+		# low voices it asked for pitches several times past the top of that range
+		# (dracula at its default: ~f1457 against a maximum of 413).
+		try:
+			value = self._pitchValue(item.multiplier)
+		except Exception:
+			percent = max(0, min(100, self.pitch + getattr(item, "offset", 0)))
+			value = self._percentToParam(percent, minPitch, maxPitch)
+		return max(minPitch, min(maxPitch, value))
+
 	def speak(self, speechSequence):
 		# Automatic language switching hands us LangChangeCommands part way through the
 		# sequence. Split it into runs of a single engine language; each run is built and
@@ -854,9 +871,7 @@ class SynthDriver(SynthDriver):
 				char_mode_on = bool(item.state)
 				if useCommands: lst.append("~n1,1]" if char_mode_on else "~n1,0]")
 			elif isinstance(item,PitchCommand):
-				try: multiplier = item.multiplier
-				except ZeroDevisionError: multiplier = 1
-				if useCommands: lst.append(f"~f{self._pitchValue(multiplier)}]")
+				if useCommands: lst.append(f"~f{self._commandPitchValue(item)}]")
 		text = " ".join(lst)
 		# Collapse whitespace runs: layout padding counts toward the v2 dlls' 128 byte
 		# phrase buffer, needlessly forcing mid-sentence chunk cuts (and their pauses).
