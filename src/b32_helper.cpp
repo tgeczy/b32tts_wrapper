@@ -28,6 +28,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdint.h>
@@ -155,10 +156,18 @@ int main(int argc, const char** argv)
     _setmode(_fileno(stdin),  _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 
-    const char* dll_path = "b32_tts.dll";
-    if (argc >= 2) dll_path = argv[1];
-
-    bst_state* state = bst_init(dll_path);
+    // The dll path is read from the wide command line, not from argv: argv is the
+    // command line squeezed through the system ANSI codepage, which mangles any
+    // character that page lacks. NVDA add-ons live under the user's profile, so a
+    // Windows user name outside the codepage (a Hungarian name on a western European
+    // Windows, say) left the helper unable to find its engine, and NVDA silent.
+    bst_state* state = nullptr;
+    int wargc = 0;
+    wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc >= 2) state = bst_init_w(wargv[1]);
+    else if (argc >= 2) state = bst_init(argv[1]);
+    else state = bst_init("b32_tts.dll");
+    if (wargv) LocalFree(wargv);
     if (!state) return 1;
 
     // Warmup: synthesize a token utterance and throw it away so the wrapper

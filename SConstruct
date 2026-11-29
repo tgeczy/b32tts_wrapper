@@ -11,4 +11,4 @@ env.Program("bin/test_multi", "obj/test_multi.cpp", LIBS = ["user32", "winmm", "
 b32_wrapper_static = env.Object("obj/b32_wrapper_static", "obj/b32_wrapper.cpp", CPPDEFINES = [("b32w_export", "")])
 b32_v2_static = env.Object("obj/b32_v2_static", "obj/b32_v2.cpp", CPPDEFINES = [("b32w_export", "")])
 env.Program("bin/b32_spk", ["obj/argparse.c", b32_wrapper_static, b32_v2_static, "obj/b32_spk.cpp", sonic], CPPDEFINES = [("b32w_export", "")], LIBS = ["user32", "winmm", "bin/MinHook"])
-env.Program("bin/b32_helper", [b32_wrapper_static, b32_v2_static, "obj/b32_helper.cpp", sonic], CPPDEFINES = [("b32w_export", "")], LIBS = ["user32", "winmm", "bin/MinHook"])
+env.Program("bin/b32_helper", [b32_wrapper_static, b32_v2_static, "obj/b32_helper.cpp", sonic], CPPDEFINES = [("b32w_export", "")], LIBS = ["user32", "winmm", "shell32", "bin/MinHook"])
