@@ -561,6 +561,19 @@ class _Utterance:
 		log.debug("BSTDBG done")
 		synthDoneSpeaking.notify(synth=self._driver)
 
+	def settle(self):
+		"""Reports everything still owed and done, cancelled or not. For an utterance the
+		driver cut short by itself (a language change), which NVDA never cancelled and is
+		still waiting on."""
+		with self._lock:
+			due, self._owed = self._owed, []
+			for i in due:
+				synthIndexReached.notify(synth=self._driver, index=i)
+			if self._finished:
+				return
+			self._finished = True
+		synthDoneSpeaking.notify(synth=self._driver)
+
 class SynthDriver(SynthDriver):
 	name = 'bestspeech'
 	description = 'Bestspeech'
@@ -684,6 +697,10 @@ class SynthDriver(SynthDriver):
 		# Which signature this NVDA's WavePlayer.feed has; see _feed.
 		self._feedTakesSize = None
 		self.speaking = False
+		# The utterance the speech thread is on, and the cancel counts whose
+		# utterances the driver itself cut short; see _interruptSpeech.
+		self._currentUtterance = None
+		self._selfCancelled = set()
 		self._awaitFirstEngine()
 
 	def _queue(self, func, *args):
@@ -973,7 +990,7 @@ class SynthDriver(SynthDriver):
 	def _set_bstlanguage(self, vl):
 		if vl not in self._availableBstLanguages or vl == self._bstLanguage:
 			return
-		self.cancel()
+		self._interruptSpeech()
 		if not self._suppressProfileSnapshot:
 			self._snapshotProfile()
 		self._bstLanguage = vl
@@ -1289,8 +1306,11 @@ class SynthDriver(SynthDriver):
 			gen = self._cancelGen
 		utt = _Utterance(self, gen, [index for langId, text, idx in batch for index in idx])
 		if utt.cancelled():
+			if gen in self._selfCancelled:
+				utt.settle()
 			return
 		self.speaking = True
+		self._currentUtterance = utt
 		try:
 			self._speakUtterance(batch, utt)
 		except Exception:
@@ -1305,6 +1325,9 @@ class SynthDriver(SynthDriver):
 				# fed to a stopped player plays. Stop again from here, after our last
 				# feed, so no scrap of a cancelled utterance is left to be heard.
 				self._stopPlayers()
+				if gen in self._selfCancelled:
+					utt.settle()
+			self._currentUtterance = None
 
 	def _speakUtterance(self, batch, utt):
 		# Speaks the runs of one utterance back to back. Runs can land on engines with
@@ -1549,6 +1572,28 @@ class SynthDriver(SynthDriver):
 
 	def cancel(self):
 		log.debug("BSTDBG cancel")
+		self._dropSpeech()
+
+	def _interruptSpeech(self):
+		# A cancel the driver starts by itself, to change language under speech in
+		# progress. NVDA knows nothing of it and still waits for the indexes of every
+		# utterance it handed over (a say all whose configuration profile switches
+		# language would stall there), so each one cut short is settled: the one
+		# being spoken, the ones still queued, and through _selfCancelled one the
+		# speech thread has taken off the queue but not yet begun.
+		gen = self._cancelGen
+		self._selfCancelled.add(gen)
+		if len(self._selfCancelled) > 32:
+			self._selfCancelled = {gen}
+		current = self._currentUtterance
+		dropped = self._dropSpeech()
+		if current is not None:
+			current.settle()
+		for func, args, kwargs in dropped:
+			_Utterance(self, gen, [index for langId, text, idx in args[0] for index in idx]).settle()
+
+	def _dropSpeech(self):
+		# Cancels the utterance in progress and those queued; returns the queued ones.
 		# Cancels are counted, and every utterance carries the count from when NVDA
 		# handed it over. With a plain flag, an utterance the speech thread had taken
 		# off the queue but not yet started would set the flag back and be spoken in
@@ -1558,14 +1603,14 @@ class SynthDriver(SynthDriver):
 		# Drop the utterances still queued. Anything else waiting there (an engine
 		# warmup after a language switch) is put back.
 		kept = []
+		dropped = []
 		while True:
 			try:
 				item = self._bgQueue.get_nowait()
 			except queue.Empty:
 				break
 			self._bgQueue.task_done()
-			if item[0] != self._speakBg:
-				kept.append(item)
+			(dropped if item[0] == self._speakBg else kept).append(item)
 		for item in kept:
 			self._bgQueue.put(item)
 		self._stopPlayers()
@@ -1573,6 +1618,7 @@ class SynthDriver(SynthDriver):
 		# no-op for the idle ones.
 		for engine in self._loadedEngines():
 			engine.cancel()
+		return dropped
 
 	def pause(self, switch):
 		for player in list(self._players.values()):
