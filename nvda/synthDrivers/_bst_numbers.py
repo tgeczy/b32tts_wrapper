@@ -158,7 +158,9 @@ def localizeNumbers(text, langId, full):
 	sep = "" if langId == "jpn" else " "
 	def repl(m):
 		s = m.group(0)
-		if full and len(s) <= maxDigits:
+		# A leading zero marks a code rather than a quantity ("007", a zip code); as
+		# a number its zeros would vanish, so it is read digit by digit instead.
+		if full and len(s) <= maxDigits and not (len(s) > 1 and s[0] == "0"):
 			return toWords(int(s))
 		return sep.join(digitNames[int(c)] for c in s) if sep else "".join(digitNames[int(c)] for c in s)
 	return re.sub(r"\d+", repl, text)

@@ -780,7 +780,15 @@ class SynthDriver(SynthDriver):
 	def _formatNumbers(self, text, langId):
 		sep = self._numberSeparators.get(langId, ",")
 		def replace_num(m):
-			grouped = format(int(m.group(0)), ",")
+			digits = m.group(0)
+			# A number written with a leading zero is a code, not a quantity (a zip
+			# code, a part number), and grouping it through int() dropped the zeros:
+			# "02134" was sent as "2,134". Past 18 digits it is not a quantity anyone
+			# reads as one either, and past 4300 int() refuses the string outright,
+			# which raised out of speak(). Both are left exactly as written.
+			if digits[0] == "0" or len(digits) > 18:
+				return digits
+			grouped = format(int(digits), ",")
 			return grouped if sep == "," else grouped.replace(",", sep)
 		return re.sub(r"\b\d{5,}\b", replace_num, text)
 
