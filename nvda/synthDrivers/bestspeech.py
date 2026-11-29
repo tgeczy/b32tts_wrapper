@@ -121,6 +121,21 @@ def _profilePath():
 	except Exception:
 		return os.path.join(os.path.dirname(__file__), "bestspeechLanguageProfiles.json")
 
+def _mayWriteConfig():
+	# NVDA itself never writes its configuration while running on a secure screen
+	# (logon, UAC) or from the installer's launcher; this driver's profile file lives
+	# in the same folder, so it keeps to the same rule.
+	try:
+		import NVDAState
+		return bool(NVDAState.shouldWriteToDisk())
+	except Exception:
+		pass
+	try:
+		import globalVars
+		return not (getattr(globalVars.appArgs, "secure", False) or getattr(globalVars.appArgs, "launcher", False))
+	except Exception:
+		return True
+
 bst_async_callback = CFUNCTYPE(c_long, c_void_p, c_long, c_void_p)
 
 def _patchVoicePanelLanguageRefresh():
@@ -424,7 +439,12 @@ class SynthDriver(SynthDriver):
 		self._languageProfiles = {}
 		try:
 			with open(_profilePath(), "r", encoding="utf-8") as f:
-				self._languageProfiles = json.load(f)
+				loaded = json.load(f)
+			# The file is hand-editable; keep only what has the shape this driver
+			# reads (a profile per language), so an odd edit can't raise later from
+			# the middle of a language switch or of terminate.
+			if isinstance(loaded, dict):
+				self._languageProfiles = {k: v for k, v in loaded.items() if isinstance(k, str) and isinstance(v, dict)}
 		except FileNotFoundError:
 			pass
 		except Exception:
@@ -558,6 +578,15 @@ class SynthDriver(SynthDriver):
 			return 1.0
 		return 10.0 ** (self._volumeParam(langId) / 20.0)
 
+	def initSettings(self):
+		# On the very first load of this driver NVDA saves the defaults and never calls
+		# loadSettings, so profile snapshots stayed suppressed for that whole session
+		# and nothing set per language was remembered. Lift the suppression here too.
+		try:
+			super().initSettings()
+		finally:
+			self._suppressProfileSnapshot = False
+
 	def loadSettings(self, onlyChanged = False):
 		# We can probably remove this in a bit, we override this to make sure people's excitation setting doesn't break across addon versions.
 		super().loadSettings(onlyChanged)
@@ -573,11 +602,23 @@ class SynthDriver(SynthDriver):
 			except Exception:
 				pass
 		self._languageProfiles[self._bstLanguage] = profile
+		if not _mayWriteConfig():
+			return
+		# Written beside the real file and moved over it in one step, so a crash or
+		# power loss mid-write can't leave a truncated file (which would read as "no
+		# profiles" next time and silently reset every language).
+		path = _profilePath()
+		tmp = path + ".tmp"
 		try:
-			with open(_profilePath(), "w", encoding="utf-8") as f:
+			with open(tmp, "w", encoding="utf-8") as f:
 				json.dump(self._languageProfiles, f, indent="\t")
+			os.replace(tmp, path)
 		except Exception:
 			log.error("Failed to save bestspeech language profiles", exc_info=True)
+			try:
+				os.remove(tmp)
+			except OSError:
+				pass
 
 	def _applyProfile(self, langId):
 		profile = self._languageProfiles.get(langId)
