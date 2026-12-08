@@ -126,6 +126,12 @@ Returns true if the loaded dll is a 2006 v2 language dll rather than the classic
 Applies a linear software gain to all audio the engine produces from then on (1 leaves it untouched). Peaks past about three quarters of full scale are bent smoothly toward full scale rather than hard clipped. Meant for engines whose ~g gain command can't be used; the NVDA addon's helper protocol carries it as a float after the rate multiplier.
 
 
+## About the bundled engine dlls
+
+The code of this project is released into the public domain, and anyone may redistribute it. That does not extend to the speech engine it wraps, which is not ours. b32_tts.dll and the dll_*.dll language builds in the bin folder are original, unmodified BeSTspeech binaries by Berkeley Speech Technologies. They were preserved and published by third parties (the language builds come from Rommix's BeSTspeech repository) and are vendored here only so that the wrapper and the NVDA addon work out of the box. We claim no rights to them, and nothing here is sold.
+
+If you hold rights to these files and want them removed, open an issue on this repository or use GitHub's copyright removal form, and they will be taken out.
+
 ## Notes
 * This has not been tested in a multithreaded conntext. It's probably best to create a new bst_state for each thread.
 * If you want to build the wrapper statically, make sure to define b32w_export to an empty value on the compiler command line so that the dllexport attribute won't be applied to the wrapper's functions, and make sure to link with bin/MinHook.lib in that case.
