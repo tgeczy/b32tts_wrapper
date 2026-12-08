@@ -273,6 +273,14 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 	bst_v2_carry carry;
 	carry.count = carry.total = 0;
 	int audio_budget = bst_v2_audio_budget(wtext, prefix_len);
+	// How much of a number that opens a chunk may go to the engine in one piece. Such a
+	// number is exempt from the phrase and token limits (see the scan below), but not
+	// from the audio ring: a long digit run let through whole wrapped it and lost its
+	// beginning, e.g. 60 digits at the neutral rate played 3 seconds of their 32, and
+	// at the slowest rate 20 digits were enough. A digit's audio runs a little under
+	// its weight of 10, hence the allowance over the plain budget: about 33 digits at
+	// the neutral rate, 12 at the slowest, each well inside the ring.
+	int number_budget = audio_budget + audio_budget * 3 / 10;
 	int pos = 0;
 	while (pos < content_len && !s->async_stop_speaking) {
 		int remain = content_len - pos;
@@ -344,6 +352,10 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 				// Audio-budget overflow prefers a cut right after the last honored
 				// break (a comma boundary sounds intended), then the last space.
 				if (at < 0 && total >= audio_budget) at = safe_cut(last_break >= 0? last_break + 1 : (run_space > 0? run_space + 1 : i));
+				// The one limit a number can't be let through whole is the audio ring. A
+				// number opening the chunk that outgrows it is cut where it stands: split
+				// digits are still spoken, digits past the ring are not.
+				if (at < 0 && digit_start == 0 && total >= number_budget) at = i;
 				if (at >= 0) {
 					forced = at;
 					break;
@@ -381,14 +393,15 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 				}
 				if (last_tilde > last_bracket && last_tilde > 0) take = last_tilde;
 				// Nor inside a number: back off to its start, or if the number opens
-				// the chunk, extend to its end (bounded by the window).
+				// the chunk, extend to its end (bounded by the window, and by how much
+				// of a number fits the audio ring; see number_budget).
 				if (take < remain && bst_v2_is_digit(content[pos + take - 1]) && bst_v2_is_digit(content[pos + take])) {
 					int b = take;
 					while (b > 0 && bst_v2_is_digit(content[pos + b - 1])) b--;
 					if (b > 0) take = b;
 					else {
 						int e = take;
-						while (e < remain && e < chunk_window && bst_v2_is_digit(content[pos + e])) e++;
+						while (e < remain && e < chunk_window && e * 10 < number_budget && bst_v2_is_digit(content[pos + e])) e++;
 						take = e;
 					}
 				}
