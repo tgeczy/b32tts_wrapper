@@ -67,24 +67,75 @@ voices = {
 #   vocalizes a short artifact per command while applying no effect; Greek strips them
 #   along with all other non-Greek text. For these, rate is applied through the sonic
 #   time stretcher and volume through the audio player instead.
+#
+# Several builds of one language can sit side by side. The ids with a date suffix are
+# the earlier "2005" builds (TTS_ENG.DLL and friends, also preserved by Rommix), renamed
+# to dll_<language>_<year><month>.dll after their build date. They export the same three
+# functions but take narrow text; the wrapper detects that and still wants utf-8 from
+# us. Everything that depends on the language rather than the build (number words,
+# decimal words, separators) is looked up through _baseLanguage. Each language's newest
+# build comes first, so automatic language switching keeps landing on it. The command
+# modes of the dated builds were measured the same way as the others, not inherited.
 languages = OrderedDict([
 	("classic", ("Classic English (1994)", "b32_tts.dll", "en", "windows-1252", "classic")),
 	("eng", ("English", "dll_eng.dll", "en", "utf-8", "tilde")),
+	("eng_200506", ("English", "dll_eng_200506.dll", "en", "utf-8", "tilde")),
 	# Arabic (dll_ara.dll) is intentionally absent: that dll's synthesis core is a stub
 	# which emits the same short buffer of digital silence (peak amplitude 0) no matter
 	# what text it's given, in either Latin or Arabic script.
 	("dut", ("Dutch", "dll_dut.dll", "nl", "utf-8", "tilde")),
 	("fre", ("French", "dll_fre.dll", "fr", "utf-8", "tilde")),
+	("fre_200603", ("French", "dll_fre_200603.dll", "fr", "utf-8", "tilde")),
 	("ger", ("German", "dll_ger.dll", "de", "utf-8", "tilde")),
+	("ger_200506", ("German", "dll_ger_200506.dll", "de", "utf-8", "tilde")),
 	("gre", ("Greek", "dll_gre.dll", "el", "utf-8", "none")),
+	("gre_200510", ("Greek", "dll_gre_200510.dll", "el", "utf-8", "none")),
+	("gre_200507", ("Greek", "dll_gre_200507.dll", "el", "utf-8", "none")),
 	("heb", ("Hebrew", "dll_heb.dll", "he", "utf-8", "tilde")),
 	("ita", ("Italian", "dll_ita.dll", "it", "utf-8", "tilde")),
+	("ita_200506", ("Italian", "dll_ita_200506.dll", "it", "utf-8", "tilde")),
 	("jpn", ("Japanese", "dll_jpn.dll", "ja", "utf-8", "none")),
+	("jpn_200512", ("Japanese", "dll_jpn_200512.dll", "ja", "utf-8", "none")),
 	("pol", ("Polish", "dll_pol.dll", "pl", "utf-8", "none")),
 	("por", ("Portuguese", "dll_por.dll", "pt", "utf-8", "tilde")),
+	("por_200506", ("Portuguese", "dll_por_200506.dll", "pt", "utf-8", "tilde")),
 	("rus", ("Russian", "dll_rus.dll", "ru", "utf-8", "tilde")),
+	("rus_200509", ("Russian", "dll_rus_200509.dll", "ru", "utf-8", "tilde")),
+	("rus_200508", ("Russian", "dll_rus_200508.dll", "ru", "utf-8", "tilde")),
 	("spa", ("Spanish", "dll_spa.dll", "es", "utf-8", "tilde")),
+	("spa_200506", ("Spanish", "dll_spa_200506.dll", "es", "utf-8", "tilde")),
 ])
+
+def _baseLanguage(langId):
+	# "eng_200506" -> "eng": the language a dated build speaks.
+	return langId.partition("_")[0]
+
+_monthNames = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
+
+def _dllBuildDate(path):
+	# The month and year the dll was linked, read from its PE header, e.g. "June 2005".
+	# Shown after the language name so it is plain which build is being loaded; taken
+	# from the file itself rather than a table, so the label can't drift from the dll.
+	try:
+		with open(path, "rb") as f:
+			f.seek(0x3c)
+			peOffset = struct.unpack("<I", f.read(4))[0]
+			f.seek(peOffset)
+			if f.read(4) != b"PE\0\0":
+				return None
+			f.seek(peOffset + 8)
+			stamp = struct.unpack("<I", f.read(4))[0]
+		built = time.gmtime(stamp)
+		return "%s %d" % (_monthNames[built.tm_mon - 1], built.tm_year)
+	except Exception:
+		return None
+
+def _languageLabel(langId, basePath):
+	label, dllName = languages[langId][:2]
+	if langId == "classic":
+		return label
+	built = _dllBuildDate(os.path.join(basePath, dllName))
+	return "%s (%s)" % (label, built) if built else label
 
 # Settings remembered separately for each language, snapshotted whenever the user
 # switches language (and on NVDA exit) and restored when they switch back. Stored as
@@ -648,7 +699,7 @@ class SynthDriver(SynthDriver):
 		self._availableBstLanguages = OrderedDict()
 		for langId, (label, dllName, nvdaLang, encoding, cmdMode) in languages.items():
 			if os.path.isfile(os.path.join(self._basePath, dllName)):
-				self._availableBstLanguages[langId] = StringParameterInfo(langId, label)
+				self._availableBstLanguages[langId] = StringParameterInfo(langId, _languageLabel(langId, self._basePath))
 		if not self._availableBstLanguages:
 			# Nothing found; keep the classic entry so init proceeds (and fails loudly) the same way older addon versions did.
 			self._availableBstLanguages["classic"] = StringParameterInfo("classic", languages["classic"][0])
@@ -1104,11 +1155,11 @@ class SynthDriver(SynthDriver):
 	}
 
 	def _normalizeDecimals(self, text, langId):
-		word = self._decimalWords.get(langId, "point")
+		word = self._decimalWords.get(_baseLanguage(langId), "point")
 		return re.sub(r"(?<=\d)\.(?=\d)", f" {word} ", text)
 
 	def _formatNumbers(self, text, langId):
-		sep = self._numberSeparators.get(langId, ",")
+		sep = self._numberSeparators.get(_baseLanguage(langId), ",")
 		def replace_num(m):
 			digits = m.group(0)
 			# A number written with a leading zero is a code, not a quantity (a zip
@@ -1246,7 +1297,7 @@ class SynthDriver(SynthDriver):
 			# is what a dash means in prose. NVDA still announces the symbol name at
 			# higher punctuation levels before text ever reaches us.
 			text = re.sub(r"\b(\w+)['’]s\b", lambda m: m.group(0) if m.group(1).lower() in _isContractions else m.group(1) + "s", text)
-			text = re.sub(r"(?<=\d)\s*[–—]\s*(?=\d)", f" {self._rangeWords.get(langId, 'to')} ", text)
+			text = re.sub(r"(?<=\d)\s*[–—]\s*(?=\d)", f" {self._rangeWords.get(_baseLanguage(langId), 'to')} ", text)
 			text = re.sub(r"\s*[–—―]+\s*", ", ", text)
 			# Typographic quotes and friends; see _v2PunctTable for why these must
 			# not reach a v2 engine ("O diaeresis" announcements).
@@ -1256,7 +1307,7 @@ class SynthDriver(SynthDriver):
 			# entirely, Polish only spells them); convert numbers to words in Python.
 			# With number processing off, digits are still made audible, just read out
 			# individually rather than as full numbers.
-			text = _bst_numbers.localizeNumbers(text, langId, self._numberProcessing)
+			text = _bst_numbers.localizeNumbers(text, _baseLanguage(langId), self._numberProcessing)
 		elif self._numberProcessing:
 			text = self._formatNumbers(text, langId)
 		volume = self._volumeParam(langId)

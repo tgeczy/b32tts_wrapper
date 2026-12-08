@@ -29,6 +29,28 @@ The command line utility grew a matching -d switch to select the engine dll, for
 
 The NVDA addon exposes all of this as a Language combo box in the synthesizer settings dialog. Copy any v2 language dlls you have into the addon's synthDrivers folder (next to b32_tts.dll) and they will appear in the list alongside Classic English, which remains the default. Voices, rate boost and the other settings work on every language.
 
+### The 2005 builds
+
+Rommix's BeSTspeech repository also holds an earlier set of the language dlls, in its v2/2005 DLLs folder (TTS_ENG.DLL and friends, built between June 2005 and March 2006). They export the same three functions as the 2006 builds, but their Say_TTS takes narrow text in the language's Windows codepage where the 2006 builds take wide text; handed a wide string they speak its first letter and stop. The wrapper tells the two generations apart from the dll's own code (every 2006 Say_TTS refers to WideCharToMultiByte within its first few instructions, no 2005 one does) and converts each chunk to the codepage the 2006 build of that language uses internally: 1252 for the western European languages, 1250 Polish, 1251 Russian, 1253 Greek, 1255 Hebrew and 932 Japanese. Callers pass utf-8 either way, and chunking, limits and commands work the same.
+
+These dlls are not included here. To use them, copy them next to the other dlls under the names below. The name is how the wrapper finds each one's language (the three letters after dll_) and how the NVDA addon lists it:
+
+* TTS_ENG.DLL as dll_eng_200506.dll
+* TTS_FRE.DLL as dll_fre_200603.dll
+* TTS_GER.DLL as dll_ger_200506.dll
+* TTS_GRE.DLL as dll_gre_200507.dll
+* TTS_GRE_2.DLL as dll_gre_200510.dll
+* TTS_ITA.DLL as dll_ita_200506.dll
+* TTS_JARO.DLL (Japanese) as dll_jpn_200512.dll
+* TTS_POR.DLL as dll_por_200506.dll
+* TTS_RUS.DLL as dll_rus_200508.dll
+* TTS_RUS_2.DLL as dll_rus_200509.dll
+* TTS_SPA.DLL as dll_spa_200506.dll
+
+In the NVDA addon each then appears as its own entry of the Language combo box, after that language's 2006 build. Every v2 entry is labelled with the month and year its dll was built, read from the file itself, for example "German (October 2006)" and "German (June 2005)", so it is plain which build is loaded. Automatic language switching keeps using the 2006 build of a language unless a dated build of it is the selected one.
+
+Eight of the eleven produce audio identical, sample for sample, to their 2006 counterparts on every text tried, so the 2006 builds of those appear to be the same engine with a wide text entry point added. German of June 2005, Italian of June 2005 and Greek of July 2005 differ audibly from the later builds.
+
 The addon also supports NVDA's automatic language switching. With it enabled in NVDA's speech settings, a stretch of text marked as being in another language is spoken by that language's dll and the rest of the sentence continues on the one you selected, so a French quotation in an English document is read in French. There is one dll per language, so dialects fall back to their base language (en-GB and en-US are both just English) and languages with no dll present stay on your selected language; NVDA reports those as unsupported if you have asked it to. Because the switch happens mid utterance, an engine is kept loaded for each language that gets spoken rather than being reloaded on every switch, and the classic engine's 11025hz output and the v2 dlls' 10800hz each get their own audio player. The v2 dlls are about 12db quieter than the classic engine, which is why they default to a higher volume; that same offset is applied to a switched-to stretch so the sentence doesn't change loudness half way through.
 
 ## How to build?

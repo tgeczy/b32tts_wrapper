@@ -45,10 +45,18 @@ static bool bst_v2_debug() {
 //   (other builds hold to ~250); Hebrew produces partial output past ~90 regardless of
 //   punctuation; Japanese truncates at ~9 SECONDS of synthesized audio, which no
 //   punctuation resets, so its calls must stay near 40 chars (~8s at neutral rate).
+//
+// The filename's language code also picks the codepage the frontend reads its narrow
+// text in. These are not guesses: each 2006 build pushes its codepage as a constant
+// right before the WideCharToMultiByte call at the top of Say_TTS (1252 for the
+// western European builds, 1250 Polish, 1251 Russian, 1253 Greek, 1255 Hebrew, 932
+// Japanese). Only the name's first three letters after dll_ are read, so dated copies
+// like dll_eng_200506.dll share their language's profile.
 static void bst_v2_limits(bst_state* s) {
 	s->v2_chunk_limit = 240;
 	s->v2_phrase_limit = 112;
 	s->v2_token_limit = 112;
+	s->v2_codepage = 1252;
 	wchar_t path[MAX_PATH];
 	if (!GetModuleFileNameW(s->dll, path, MAX_PATH)) return;
 	wchar_t* base = wcsrchr(path, L'\\');
@@ -63,6 +71,54 @@ static void bst_v2_limits(bst_state* s) {
 	else if (!wcsncmp(lang, L"rus", 3)) { s->v2_chunk_limit = 224; s->v2_token_limit = 40; }
 	else if (!wcsncmp(lang, L"heb", 3)) { s->v2_chunk_limit = 88; s->v2_phrase_limit = 34; s->v2_token_limit = 34; }
 	else if (!wcsncmp(lang, L"jpn", 3)) s->v2_chunk_limit = 40;
+	if (!wcsncmp(lang, L"pol", 3)) s->v2_codepage = 1250;
+	else if (!wcsncmp(lang, L"rus", 3)) s->v2_codepage = 1251;
+	else if (!wcsncmp(lang, L"gre", 3)) s->v2_codepage = 1253;
+	else if (!wcsncmp(lang, L"heb", 3)) s->v2_codepage = 1255;
+	else if (!wcsncmp(lang, L"jpn", 3)) s->v2_codepage = 932;
+}
+
+// The 2005 builds (TTS_ENG.DLL and friends, mid 2005 to early 2006) export the same
+// three names as the 2006 ones, but their Say_TTS takes NARROW text: handed a wide
+// string they read its first byte, speak that one letter and stop at the zero that
+// follows. The difference is visible in the code. Every 2006 Say_TTS converts its
+// argument with WideCharToMultiByte within its first 70 bytes; every 2005 Say_TTS is
+// a 28 byte stub that passes its argument straight through to the frontend. So: find
+// the dll's import slot for WideCharToMultiByte and look for a reference to it at the
+// top of Say_TTS. No reference means the dll wants narrow text. (The import itself
+// proves nothing, since the C runtime inside every build pulls it in.)
+static bool bst_v2_takes_narrow(bst_state* s) {
+	const BYTE* base = (const BYTE*)s->dll;
+	const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+	const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+	const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	if (!dir.VirtualAddress) return false;
+	const void* slot = nullptr;
+	for (const IMAGE_IMPORT_DESCRIPTOR* imp = (const IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); imp->Name && !slot; imp++) {
+		if (!imp->OriginalFirstThunk) continue; // Names are gone once bound; these builds all keep them.
+		const IMAGE_THUNK_DATA* names = (const IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk);
+		const IMAGE_THUNK_DATA* slots = (const IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+		for (int i = 0; names[i].u1.AddressOfData; i++) {
+			if (IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal)) continue;
+			const IMAGE_IMPORT_BY_NAME* name = (const IMAGE_IMPORT_BY_NAME*)(base + names[i].u1.AddressOfData);
+			if (!strcmp((const char*)name->Name, "WideCharToMultiByte")) {
+				slot = &slots[i];
+				break;
+			}
+		}
+	}
+	if (!slot) return true; // Can't convert wide text without it.
+	// Stay inside the image while scanning, however close to its end Say_TTS sits.
+	const BYTE* code = (const BYTE*)s->v2_say;
+	const BYTE* end = base + nt->OptionalHeader.SizeOfImage;
+	if (code < base || code >= end) return false;
+	size_t span = (size_t)(end - code) < 128? (size_t)(end - code) : 128;
+	for (size_t i = 0; i + sizeof(slot) <= span; i++) {
+		if (!memcmp(code + i, &slot, sizeof(slot))) return false;
+	}
+	return true;
 }
 
 // On top of the text-side limits, the engines synthesize each Say_TTS call into a
@@ -125,6 +181,8 @@ bool bst_v2_setup(bst_state* s) {
 	// strips the Latin warmup text) can't leave callers configuring a 10000hz player.
 	s->sample_rate = 10800;
 	bst_v2_limits(s);
+	s->v2_narrow = bst_v2_takes_narrow(s);
+	if (bst_v2_debug()) fprintf(stderr, "[v2] text interface: %s, codepage %u\n", s->v2_narrow? "narrow (2005 build)" : "wide (2006 build)", s->v2_codepage);
 	s->v2_init();
 	return true;
 }
@@ -265,8 +323,16 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 	// go through the loop so the phrase-limit scan below can split it; a 130-240 char
 	// stretch without honored punctuation (a URL glued to surrounding words, say)
 	// would otherwise reach the engine whole and get its first phrase silently dropped.
-	wchar_t* chunk = (wchar_t*)malloc((prefix_len + V2_MAX_CARRY * V2_CMD_MAX + window + 1) * sizeof(wchar_t));
-	if (!chunk) {
+	int chunk_cap = prefix_len + V2_MAX_CARRY * V2_CMD_MAX + window + 1;
+	wchar_t* chunk = (wchar_t*)malloc(chunk_cap * sizeof(wchar_t));
+	// The narrow builds get each finished chunk converted to their codepage, so all the
+	// chunking above and below works on the same wide text for both generations. Two
+	// bytes per character covers the widest codepage here (Japanese, cp932).
+	int narrow_size = chunk_cap * 2;
+	char* narrow = s->v2_narrow? (char*)malloc(narrow_size) : nullptr;
+	if (!chunk || (s->v2_narrow && !narrow)) {
+		free(chunk);
+		free(narrow);
 		free(wtext);
 		return;
 	}
@@ -419,7 +485,14 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 		s->v2_trim_lead = pos > 0;
 		s->v2_trim_trail = pos + take < content_len;
 		if (bst_v2_debug()) fwprintf(stderr, L"[v2chunk] pos=%d take=%d carry=%d stop=%d text=%.64s\n", pos, take, carry.count, (int)s->async_stop_speaking, chunk + prefix_len);
-		s->v2_say(chunk);
+		if (s->v2_narrow) {
+			// Characters the codepage can't hold become its default character, as they
+			// do inside the 2006 builds' own conversion.
+			int n = WideCharToMultiByte(s->v2_codepage, 0, chunk, -1, narrow, narrow_size, nullptr, nullptr);
+			if (n <= 0) narrow[0] = 0;
+			narrow[narrow_size - 1] = 0;
+			((v2SayNarrowFunc)s->v2_say)(narrow);
+		} else s->v2_say(chunk);
 		if (bst_v2_debug()) fwprintf(stderr, L"[v2chunk] said, stop=%d\n", (int)s->async_stop_speaking);
 		// Remember the commands this chunk changed, for the chunks after it.
 		for (int i = 0; i < take; i++) {
@@ -432,6 +505,7 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 		pos += take;
 	}
 	free(chunk);
+	free(narrow);
 	free(wtext);
 }
 

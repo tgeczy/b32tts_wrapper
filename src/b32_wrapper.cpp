@@ -94,6 +94,7 @@ MMRESULT WINAPI waveOutOpenHook(LPHWAVEOUT outptr, UINT device, LPCWAVEFORMATEX 
 	// peaks at 10700-10800hz, and the Russian dll actually declares 10800 - the one
 	// build that told the truth. All v2 output is therefore played at 10800 (wav
 	// headers, the helper handshake and sonic all follow).
+	if (winmm_hooked_state->is_v2 && getenv("B32_DEBUG")) fprintf(stderr, "[v2] engine declares %luhz, %d bit, %d channel\n", (unsigned long)format->nSamplesPerSec, (int)format->wBitsPerSample, (int)format->nChannels);
 	winmm_hooked_state->sample_rate = winmm_hooked_state->is_v2? 10800 : format->nSamplesPerSec;
 	// Now that the true output format is known, bring the sonic stream in line with it. The v2 language dlls don't all share one sample rate, so this can't be hardcoded.
 	if (winmm_hooked_state->sonic_stream && sonicGetSampleRate(winmm_hooked_state->sonic_stream) != winmm_hooked_state->sample_rate) sonicSetSampleRate(winmm_hooked_state->sonic_stream, winmm_hooked_state->sample_rate);

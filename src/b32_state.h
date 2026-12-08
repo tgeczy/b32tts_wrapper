@@ -17,11 +17,14 @@ typedef void (__cdecl *bstDestroyFunc)();
 typedef void (__cdecl *bstSetParamsFunc)(long*, int, int);
 typedef void (__cdecl *bstGetParamsFunc)(long*, int, int*);
 
-// V2 (2006 Lingvosoft-era dll_xx.dll) function typedefs. These stripped down builds
-// export only three functions and take wide character text.
+// V2 (2005-2006 Lingvosoft-era dll_xx.dll) function typedefs. These stripped down builds
+// export only three functions. The 2006 builds' Say_TTS takes wide character text; the
+// 2005 builds export the same name but take narrow text in the language's Windows
+// codepage (see bst_v2_takes_narrow), so the pointer is cast at the call.
 typedef int (__cdecl *v2InitFunc)();
 typedef int (__cdecl *v2DeInitFunc)();
 typedef int (__cdecl *v2SayFunc)(const wchar_t*);
+typedef int (__cdecl *v2SayNarrowFunc)(const char*);
 
 // This structure contains all state information required to use bestspeech, including the dll module handle, required bst function pointers and the bestspeak handle itself.
 struct bst_state {
@@ -38,6 +41,8 @@ struct bst_state {
 	v2InitFunc v2_init;
 	v2DeInitFunc v2_deinit;
 	v2SayFunc v2_say;
+	bool v2_narrow;       // Say_TTS takes char* in v2_codepage rather than wchar_t* (the 2005 builds).
+	unsigned v2_codepage; // The Windows codepage the language's frontend reads: what the 2006 builds convert to internally, and what the 2005 builds must be handed.
 	// Per-dll text limits, all in expansion-weighted characters (see the scan in
 	// bst_v2_speak). The builds differ: measured ceilings range from Hebrew's 41-char
 	// phrase budget to Dutch's 151+. Set by bst_v2_setup from the dll's filename.
