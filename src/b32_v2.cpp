@@ -120,7 +120,10 @@ bool bst_v2_setup(bst_state* s) {
 	s->v2_say = (v2SayFunc)GetProcAddress(s->dll, "Say_TTS");
 	if (!s->v2_init || !s->v2_say) return false;
 	s->is_v2 = true;
-	s->sample_rate = 10000;
+	// Every v2 rate the wrapper reports is 10800 (see waveOutOpenHook). Set it here as
+	// well, not only when the dll opens audio, so a warmup that produces no sound (Greek
+	// strips the Latin warmup text) can't leave callers configuring a 10000hz player.
+	s->sample_rate = 10800;
 	bst_v2_limits(s);
 	s->v2_init();
 	return true;
@@ -160,6 +163,80 @@ static bool bst_v2_phrase_break_at(const wchar_t* text, int len, int i) {
 	return i + 1 >= len || bst_v2_is_space(text[i + 1]);
 }
 
+static bool bst_v2_is_digit(wchar_t c) {
+	return c >= L'0' && c <= L'9';
+}
+
+// Every chunk, its re-applied command prefix included, stays under the European builds'
+// ~252 char text buffer, past which the process dies outright.
+#define V2_HARD_TEXT_LIMIT 248
+// Inline commands are short ("~n10,0]", "~f175]", "~~1,0]"); anything longer, or with
+// whitespace in it, is text that happens to contain a tilde (and "~|" has no bracket).
+#define V2_CMD_MAX 24
+// Mid-text commands remembered across chunk cuts (spelling mode, pitch, ...).
+#define V2_MAX_CARRY 6
+
+// Length of the ~...] command starting at text[i], or 0 if none starts there.
+static int bst_v2_command_len(const wchar_t* text, int len, int i) {
+	if (text[i] != L'~') return 0;
+	for (int j = i + 1; j < len && j - i < V2_CMD_MAX; j++) {
+		wchar_t c = text[j];
+		if (c == L']') return j - i + 1;
+		if (bst_v2_is_space(c) || (c == L'~' && j != i + 1)) return 0;
+	}
+	return 0;
+}
+
+// The part of a command naming which setting it changes, so a later command for the
+// same setting replaces an earlier one: up to the first comma for the two-argument
+// commands ("~n1," is spelling mode, "~n10," abbreviations, "~~1," phrase prediction),
+// otherwise the command letters before the value ("~f" for "~f175]").
+static int bst_v2_command_key_len(const wchar_t* cmd, int len) {
+	for (int k = 1; k < len; k++) if (cmd[k] == L',') return k + 1;
+	int k = 1;
+	while (k < len && !bst_v2_is_digit(cmd[k]) && cmd[k] != L'-' && cmd[k] != L']') k++;
+	return k;
+}
+
+// The engines reset every command at each Say_TTS call, so a mode switched on part way
+// through the text (NVDA's spelling mode, a capital's pitch change) would silently end
+// at the next chunk cut. Commands seen in already-spoken chunks are kept here, one per
+// setting, and re-applied after the leading prefix on every following chunk.
+struct bst_v2_carry {
+	wchar_t cmd[V2_MAX_CARRY][V2_CMD_MAX + 1];
+	int len[V2_MAX_CARRY];
+	int count;
+	int total; // Sum of len[], the room the carried commands take in a chunk.
+};
+
+static void bst_v2_carry_add(bst_v2_carry* carry, const wchar_t* cmd, int len) {
+	int key = bst_v2_command_key_len(cmd, len);
+	for (int k = 0; k < carry->count; k++) {
+		if (carry->len[k] >= key && !wcsncmp(carry->cmd[k], cmd, key)) {
+			// Same setting: drop the old value so the newest lands last and wins.
+			carry->total -= carry->len[k];
+			for (int m = k + 1; m < carry->count; m++) {
+				memcpy(carry->cmd[m - 1], carry->cmd[m], sizeof(carry->cmd[m]));
+				carry->len[m - 1] = carry->len[m];
+			}
+			carry->count--;
+			break;
+		}
+	}
+	if (carry->count == V2_MAX_CARRY) {
+		carry->total -= carry->len[0];
+		for (int m = 1; m < carry->count; m++) {
+			memcpy(carry->cmd[m - 1], carry->cmd[m], sizeof(carry->cmd[m]));
+			carry->len[m - 1] = carry->len[m];
+		}
+		carry->count--;
+	}
+	memcpy(carry->cmd[carry->count], cmd, len * sizeof(wchar_t));
+	carry->len[carry->count] = len;
+	carry->count++;
+	carry->total += len;
+}
+
 void bst_v2_speak(bst_state* s, const char* utf8_text) {
 	int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, nullptr, 0);
 	if (wlen <= 0) return;
@@ -167,13 +244,15 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 	if (!wtext) return;
 	MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, wtext, wlen);
 	int total = wlen - 1; // sans terminator
-	// Parse the leading run of ~...] commands; it becomes each chunk's prefix.
+	// Parse the leading run of ~...] commands; it becomes each chunk's prefix. The NVDA
+	// driver joins its commands with spaces ("~n10,0] ~~1,0] ~n1,1] text"), so
+	// whitespace between commands belongs to the run rather than ending it.
 	int prefix_len = 0;
-	while (prefix_len < total && wtext[prefix_len] == L'~') {
-		int j = prefix_len + 1;
-		while (j < total && wtext[j] != L']') j++;
-		if (j >= total) break; // unterminated; treat as content
-		prefix_len = j + 1;
+	for (int i = 0;;) {
+		while (i < total && bst_v2_is_space(wtext[i])) i++;
+		int cl = i < total? bst_v2_command_len(wtext, total, i) : 0;
+		if (!cl) break;
+		i = prefix_len = i + cl;
 	}
 	wchar_t* content = wtext + prefix_len;
 	int content_len = total - prefix_len;
@@ -186,16 +265,23 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 	// go through the loop so the phrase-limit scan below can split it; a 130-240 char
 	// stretch without honored punctuation (a URL glued to surrounding words, say)
 	// would otherwise reach the engine whole and get its first phrase silently dropped.
-	wchar_t* chunk = (wchar_t*)malloc((prefix_len + window + 1) * sizeof(wchar_t));
+	wchar_t* chunk = (wchar_t*)malloc((prefix_len + V2_MAX_CARRY * V2_CMD_MAX + window + 1) * sizeof(wchar_t));
 	if (!chunk) {
 		free(wtext);
 		return;
 	}
+	bst_v2_carry carry;
+	carry.count = carry.total = 0;
 	int audio_budget = bst_v2_audio_budget(wtext, prefix_len);
 	int pos = 0;
 	while (pos < content_len && !s->async_stop_speaking) {
 		int remain = content_len - pos;
-		int take = remain <= window? remain : window;
+		// The window can only shrink here: whatever the floor above allowed, the whole
+		// chunk (prefix and carried commands included) must fit the hard text buffer.
+		int chunk_window = window;
+		int room = V2_HARD_TEXT_LIMIT - prefix_len - carry.total;
+		if (chunk_window > room) chunk_window = room < 16? 16 : room;
+		int take = remain <= chunk_window? remain : chunk_window;
 		// First pass: force a cut before any punctuation-free run can overflow the
 		// engine's phrase buffer. The buffer holds NORMALIZED text, so characters are
 		// weighted by their expansion: a digit becomes a number word ("9" -> "nine",
@@ -205,10 +291,32 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 		// "token" also resets at whitespace (the per-word counter Russian truncates
 		// on). A phrase cut lands at the last space or URL separator inside the
 		// overlong run; a token by definition has none, so it's cut where it stands.
+		//
+		// Two refinements keep the cuts from damaging what they split. Inline commands
+		// are instructions, not spoken text, so they cost nothing. And no limit may cut
+		// INSIDE a digit run: the engine reads "2026" as one number, while "202" + "6"
+		// becomes two. A cut that would land mid-number moves to the number's start; a
+		// number that opens the chunk is let through whole (normalized, it becomes words
+		// with spaces between them, so the engine's own counters reset inside it).
 		{
-			int run = 0, token = 0, total = 0, run_space = -1, last_break = -1, forced = -1;
+			int run = 0, token = 0, total = 0, run_space = -1, last_break = -1, forced = -1, digit_start = -1;
 			for (int i = 0; i < take; i++) {
 				wchar_t c = content[pos + i];
+				int cl = bst_v2_command_len(content + pos, remain, i);
+				if (cl) {
+					digit_start = -1;
+					i += cl - 1;
+					continue;
+				}
+				if (bst_v2_is_digit(c)) {
+					if (digit_start < 0) digit_start = i;
+				} else digit_start = -1;
+				// A cut just before c splits a number if c continues one. Returns where
+				// to cut instead, or -1 to keep scanning (the number opens the chunk).
+				auto safe_cut = [&](int at) -> int {
+					if (at != i || digit_start < 0 || digit_start >= i) return at;
+					return digit_start > 0? digit_start : -1;
+				};
 				if (bst_v2_phrase_break_at(content + pos, remain, i)) {
 					run = 0;
 					token = 0;
@@ -230,18 +338,14 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 				run += w;
 				total += w;
 				if (!bst_v2_is_space(c)) token += w;
-				if (run >= s->v2_phrase_limit) {
-					forced = run_space > 0? run_space + 1 : i;
-					break;
-				}
-				if (token >= s->v2_token_limit) {
-					forced = i;
-					break;
-				}
+				int at = -1;
+				if (run >= s->v2_phrase_limit) at = safe_cut(run_space > 0? run_space + 1 : i);
+				if (at < 0 && token >= s->v2_token_limit) at = safe_cut(i);
 				// Audio-budget overflow prefers a cut right after the last honored
 				// break (a comma boundary sounds intended), then the last space.
-				if (total >= audio_budget) {
-					forced = last_break >= 0? last_break + 1 : (run_space > 0? run_space + 1 : i);
+				if (at < 0 && total >= audio_budget) at = safe_cut(last_break >= 0? last_break + 1 : (run_space > 0? run_space + 1 : i));
+				if (at >= 0) {
+					forced = at;
 					break;
 				}
 			}
@@ -276,17 +380,42 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 					else if (content[pos + i] == L']') last_bracket = i;
 				}
 				if (last_tilde > last_bracket && last_tilde > 0) take = last_tilde;
+				// Nor inside a number: back off to its start, or if the number opens
+				// the chunk, extend to its end (bounded by the window).
+				if (take < remain && bst_v2_is_digit(content[pos + take - 1]) && bst_v2_is_digit(content[pos + take])) {
+					int b = take;
+					while (b > 0 && bst_v2_is_digit(content[pos + b - 1])) b--;
+					if (b > 0) take = b;
+					else {
+						int e = take;
+						while (e < remain && e < chunk_window && bst_v2_is_digit(content[pos + e])) e++;
+						take = e;
+					}
+				}
 			}
 		}
 		memcpy(chunk, wtext, prefix_len * sizeof(wchar_t));
-		memcpy(chunk + prefix_len, content + pos, take * sizeof(wchar_t));
-		chunk[prefix_len + take] = 0;
+		int head = prefix_len;
+		for (int k = 0; k < carry.count; k++) {
+			memcpy(chunk + head, carry.cmd[k], carry.len[k] * sizeof(wchar_t));
+			head += carry.len[k];
+		}
+		memcpy(chunk + head, content + pos, take * sizeof(wchar_t));
+		chunk[head + take] = 0;
 		// Tighten the joins: strip dead air from chunk edges that face another chunk.
 		s->v2_trim_lead = pos > 0;
 		s->v2_trim_trail = pos + take < content_len;
-		if (bst_v2_debug()) fwprintf(stderr, L"[v2chunk] pos=%d take=%d stop=%d text=%.48s\n", pos, take, (int)s->async_stop_speaking, chunk + prefix_len);
+		if (bst_v2_debug()) fwprintf(stderr, L"[v2chunk] pos=%d take=%d carry=%d stop=%d text=%.64s\n", pos, take, carry.count, (int)s->async_stop_speaking, chunk + prefix_len);
 		s->v2_say(chunk);
 		if (bst_v2_debug()) fwprintf(stderr, L"[v2chunk] said, stop=%d\n", (int)s->async_stop_speaking);
+		// Remember the commands this chunk changed, for the chunks after it.
+		for (int i = 0; i < take; i++) {
+			int cl = bst_v2_command_len(content + pos, take, i);
+			if (cl) {
+				bst_v2_carry_add(&carry, content + pos + i, cl);
+				i += cl - 1;
+			}
+		}
 		pos += take;
 	}
 	free(chunk);

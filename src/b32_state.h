@@ -46,8 +46,7 @@ struct bst_state {
 	int v2_token_limit;  // Longest run without any whitespace (Russian truncates these far earlier than its phrase limit).
 	int sample_rate; // The true output rate: what waveOutOpen declares for classic (11025), overridden to 10800 for v2 dlls (most misdeclare 10000; Russian's honest 10800 declaration and formant alignment against classic both identify the family's true rate).
 	float pending_rate_multiplier;
-	float bass_lp; // One pole lowpass state for the v2 tone correction shelf.
-	float bass_a;  // Its coefficient, derived from the utterance's sample rate; 0 disables the shelf (classic).
+	float output_gain; // Linear gain applied to delivered pcm, soft limited (bst_set_output_gain); 1 leaves audio untouched.
 	bool v2_trim_lead;  // Strip near-silent leading edge of the current chunk's audio (chunk is not the utterance's first).
 	bool v2_trim_trail; // Strip near-silent trailing edge (more chunks follow), tightening the join.
 	bst_async_callback async_callback;

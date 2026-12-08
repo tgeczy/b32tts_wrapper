@@ -20,7 +20,8 @@ b32w_export void bst_free(bst_state* s);
 b32w_export char* bst_speak(bst_state* s, long* size, const char* text, int voice = 0, int rate = 0, float rate_multiplier = 1.0f, int gain = 0, bool pcm_header = true); // Make sure to free return values with bst_speech_free.
 b32w_export void bst_speak_async(bst_state* s, bst_async_callback callback, void* user, const char* text, int voice = 0, int rate = 0, float rate_multiplier = 1.0f, int gain = 0);
 b32w_export void bst_speech_free(char* data);
-b32w_export int bst_get_sample_rate(bst_state* s); // The engine's output sample rate in hz. Classic is always 11025; v2 dlls vary per language (usually 10000, 10800 for Russian) and the value is only exact after the first utterance has been synthesized.
+b32w_export int bst_get_sample_rate(bst_state* s); // The engine's output sample rate in hz. Classic is always 11025; all v2 dlls are played at 10800 (most misdeclare 10000).
 b32w_export bool bst_is_v2(bst_state* s); // True if the loaded dll is a 2006 language dll rather than the classic engine.
+b32w_export void bst_set_output_gain(bst_state* s, float gain); // Linear software gain on all later output, soft limited near full scale (1 = untouched). For engines whose gain command can't be used.
 
 #endif

@@ -1,4 +1,3 @@
-import array
 import json
 import os
 import struct
@@ -108,6 +107,13 @@ _v2PunctTable = str.maketrans({
 	"‐": "-", "‑": "-", "‒": "-", "−": "-",
 })
 
+# Words whose apostrophe-s is a contraction of "is" or "has", which the v2 normalizer
+# already expands correctly; see the possessive rewrite in _buildRun.
+_isContractions = frozenset((
+	"he", "she", "it", "that", "what", "who", "where", "there", "here", "how",
+	"when", "why", "this", "everyone", "everything", "nobody", "nothing", "someone", "something",
+))
+
 def _profilePath():
 	try:
 		import globalVars
@@ -195,6 +201,9 @@ class _Engine:
 		self.sampleRate = None
 		self.handle = None
 		self.helper = None
+		# Fixed once the engine is open: which path speaks it. Routing must not be
+		# inferred from helper being None, since a failed helper restart leaves it None.
+		self.outOfProcess = False
 		self._basePath = basePath
 		self._dllPath = os.path.join(basePath, dllName)
 		self._dll = wrapperDll
@@ -209,6 +218,7 @@ class _Engine:
 		helper otherwise. Returns True if it is ready to speak."""
 		if self._dll is not None and self._openInProcess():
 			return True
+		self.outOfProcess = True
 		self.sampleRate = self._startHelper()
 		return self.sampleRate is not None
 
@@ -265,25 +275,31 @@ class _Engine:
 		self.helper = None
 		return self._startHelper() is not None
 
-	def sendSpeak(self, txt, rateMultiplier):
-		# SPEAK command: [uint32 text_len][float32 rate_mult][text bytes]. Sent as a
-		# single write under the lock so a concurrent cancel from the main thread can
-		# never splice its bytes into the middle of this command.
+	def sendSpeak(self, txt, rateMultiplier, gain=1.0):
+		# SPEAK command: [uint32 text_len][float32 rate_mult][float32 gain][text bytes].
+		# Sent as a single write under the lock so a concurrent cancel from the main
+		# thread can never splice its bytes into the middle of this command.
+		helper = self.helper
+		if helper is None:
+			return False
 		try:
 			with self._lock:
-				self.helper.stdin.write(struct.pack('<If', len(txt), rateMultiplier) + txt)
-				self.helper.stdin.flush()
+				helper.stdin.write(struct.pack('<Iff', len(txt), rateMultiplier, gain) + txt)
+				helper.stdin.flush()
 			return True
-		except OSError:
+		except (OSError, ValueError):
 			log.debug("BSTDBG speakBg stdin write failed")
 			return False
 
 	def readExact(self, n):
+		helper = self.helper
+		if helper is None:
+			return None
 		buf = b""
 		while len(buf) < n:
 			try:
-				chunk = self.helper.stdout.read(n - len(buf))
-			except OSError:
+				chunk = helper.stdout.read(n - len(buf))
+			except (OSError, ValueError):
 				return None
 			if not chunk:
 				return None
@@ -291,20 +307,24 @@ class _Engine:
 		return buf
 
 	def cancel(self):
-		if self.helper is None:
+		# Runs on NVDA's main thread while the background thread may be closing or
+		# restarting this engine, so read the helper once and tolerate its pipe closing.
+		helper = self.helper
+		if helper is None:
 			return
 		# CANCEL command: text_len == 0.
 		try:
 			with self._lock:
-				self.helper.stdin.write(struct.pack('<I', 0))
-				self.helper.stdin.flush()
-		except OSError:
+				helper.stdin.write(struct.pack('<I', 0))
+				helper.stdin.flush()
+		except (OSError, ValueError):
 			pass
 
 	def kill(self):
-		if self.helper is not None:
+		helper = self.helper
+		if helper is not None:
 			try:
-				self.helper.kill()
+				helper.kill()
 			except Exception:
 				pass
 
@@ -382,6 +402,9 @@ class SynthDriver(SynthDriver):
 		# Engines that have been used, most recently used last, and the languages whose
 		# engine failed to start (so we don't try to load a broken dll on every utterance).
 		self._engines = OrderedDict()
+		# _engines is changed on the background thread (start, eviction) and read on
+		# NVDA's main thread (cancel), so every access goes through this lock.
+		self._enginesLock = threading.Lock()
 		self._badLanguages = set()
 		# One player per engine sample rate; the classic engine is 11025 hz and the v2
 		# dlls 10800, and automatic language switching can hit both in one utterance.
@@ -433,9 +456,16 @@ class SynthDriver(SynthDriver):
 	_maxLoadedEngines = 4
 
 	def _initEngine(self):
-		# Loads b32_wrapper.dll for in process synthesis, then warms up the engine and
-		# player for the currently selected language so the first utterance isn't
-		# delayed by them.
+		# Warms up the engine and player for the currently selected language so the
+		# first utterance isn't delayed by them.
+		engine = self._getEngine(self._bstLanguage)
+		if engine is not None:
+			self._getPlayer(engine.sampleRate)
+
+	def _loadWrapper(self):
+		# Loads b32_wrapper.dll for in process synthesis, once. Called from _getEngine
+		# rather than only from the queued _initEngine task: a cancel can empty the
+		# queue before that task runs, which would leave every engine on the helper.
 		if not self._wrapperLoadAttempted:
 			self._wrapperLoadAttempted = True
 			wrapper_path = os.path.join(self._basePath, 'b32_wrapper.dll')
@@ -449,22 +479,22 @@ class SynthDriver(SynthDriver):
 				self.dll.bst_speak.restype = c_void_p
 				self.dll.bst_speech_free.argtypes = (c_void_p,)
 				self.dll.bst_get_sample_rate.argtypes = (c_void_p,)
+				self.dll.bst_set_output_gain.argtypes = (c_void_p, c_float)
 			except (OSError, AttributeError):
 				# b32_wrapper.dll could not be loaded in-process (e.g. 32-bit DLL in
 				# 64-bit NVDA 2026+, or DLL simply absent). Every engine falls back to
 				# the out-of-process 32-bit helper.
 				self.dll = None
-		engine = self._getEngine(self._bstLanguage)
-		if engine is not None:
-			self._getPlayer(engine.sampleRate)
 
 	def _getEngine(self, langId):
 		# Returns a ready engine for langId, starting one if this language hasn't been
 		# spoken yet, or None if it can't be started. Background speech thread only.
-		engine = self._engines.get(langId)
-		if engine is not None:
-			self._engines.move_to_end(langId)
-			return engine
+		self._loadWrapper()
+		with self._enginesLock:
+			engine = self._engines.get(langId)
+			if engine is not None:
+				self._engines.move_to_end(langId)
+				return engine
 		if langId in self._badLanguages:
 			return None
 		engine = _Engine(self._basePath, langId, self.dll)
@@ -473,16 +503,25 @@ class SynthDriver(SynthDriver):
 			self._badLanguages.add(langId)
 			log.error("bestspeech: could not start the %s engine" % langId)
 			return None
-		self._engines[langId] = engine
-		# Evict down to the cap, never the selected language or the one just started.
-		while len(self._engines) > self._maxLoadedEngines:
-			for victim in list(self._engines):
-				if victim != langId and victim != self._bstLanguage:
-					self._engines.pop(victim).close()
+		evicted = []
+		with self._enginesLock:
+			self._engines[langId] = engine
+			# Evict down to the cap, never the selected language or the one just started.
+			while len(self._engines) > self._maxLoadedEngines:
+				for victim in list(self._engines):
+					if victim != langId and victim != self._bstLanguage:
+						evicted.append(self._engines.pop(victim))
+						break
+				else:
 					break
-			else:
-				break
+		# Closing can wait on a helper's exit; do it outside the lock so cancel never stalls.
+		for victim in evicted:
+			victim.close()
 		return engine
+
+	def _loadedEngines(self):
+		with self._enginesLock:
+			return list(self._engines.values())
 
 	def _getPlayer(self, sampleRate):
 		rate = sampleRate or 11025
@@ -512,18 +551,12 @@ class SynthDriver(SynthDriver):
 		# volume setting is applied as software gain on the pcm instead, following the
 		# same db curve the engine's gain command uses (the volume parameter spans -68
 		# to +12 db). This keeps their loudness in line with the other languages, where
-		# e.g. 100 percent volume means a +12 db engine boost.
+		# e.g. 100 percent volume means a +12 db engine boost. The wrapper applies it
+		# (in C, soft limited near full scale so the boost can't hard clip); every other
+		# command mode gets 1.0, since its volume travels as the ~g command.
+		if languages[langId][4] != "none":
+			return 1.0
 		return 10.0 ** (self._volumeParam(langId) / 20.0)
-
-	def _scaleChunk(self, chunk, factor):
-		if abs(factor - 1.0) < 0.01:
-			return chunk
-		arr = array.array('h')
-		arr.frombytes(chunk)
-		for i in range(len(arr)):
-			v = int(arr[i] * factor)
-			arr[i] = -32768 if v < -32768 else (32767 if v > 32767 else v)
-		return arr.tobytes()
 
 	def loadSettings(self, onlyChanged = False):
 		# We can probably remove this in a bit, we override this to make sure people's excitation setting doesn't break across addon versions.
@@ -734,6 +767,12 @@ class SynthDriver(SynthDriver):
 		"jpn": "てん",
 	}
 
+	# Spoken word for a dash between two numbers ("pages 10–20"), per language.
+	_rangeWords = {
+		"eng": "to", "spa": "a", "fre": "à", "ger": "bis", "ita": "a", "por": "a",
+		"dut": "tot", "pol": "do", "rus": "до", "gre": "έως", "heb": "עד", "jpn": "から",
+	}
+
 	def _normalizeDecimals(self, text, langId):
 		word = self._decimalWords.get(langId, "point")
 		return re.sub(r"(?<=\d)\.(?=\d)", f" {word} ", text)
@@ -746,10 +785,9 @@ class SynthDriver(SynthDriver):
 		return re.sub(r"\b\d{5,}\b", replace_num, text)
 
 	def _pitchValue(self, multiplier=1.0):
-		# The deeper character of the v2 voices turned out to be spectral balance, not
-		# fundamental pitch (they carry ~8 percentage points more sub-500hz energy than
-		# classic); that is corrected with a low shelf inside the wrapper, so pitch
-		# values pass through unscaled here.
+		# The deeper character of the v2 voices was a misdeclared sample rate, which the
+		# wrapper corrects by playing them at 10800hz; at that rate their pitch matches
+		# the classic engine, so pitch values pass through unscaled here.
 		return int(self._pitch * multiplier)
 
 	def speak(self, speechSequence):
@@ -819,11 +857,14 @@ class SynthDriver(SynthDriver):
 		if cmdMode != "classic":
 			# Two v2 frontend quirks. Its normalizer expands apostrophe-s into "is",
 			# so possessives read as "Ivan is"; dropping just the apostrophe gives the
-			# identical-sounding plain form (Ivans, its, lets) while other contractions
-			# stay untouched. And dashes are vocalized as a stray "oo"; a comma is what
-			# an em dash means in prose anyway, and NVDA still announces the symbol
-			# name at higher punctuation levels before text ever reaches us.
-			text = re.sub(r"(?<=\w)['’]s\b", "s", text)
+			# identical-sounding plain form (Ivans, lets). Where apostrophe-s really
+			# is "is" (he's, that's, it's) the expansion is right, so those words keep
+			# it. And dashes are vocalized as a stray "oo": a dash between numbers is a
+			# range and is read as the language's word for "to", anywhere else a comma
+			# is what a dash means in prose. NVDA still announces the symbol name at
+			# higher punctuation levels before text ever reaches us.
+			text = re.sub(r"\b(\w+)['’]s\b", lambda m: m.group(0) if m.group(1).lower() in _isContractions else m.group(1) + "s", text)
+			text = re.sub(r"(?<=\d)\s*[–—]\s*(?=\d)", f" {self._rangeWords.get(langId, 'to')} ", text)
 			text = re.sub(r"\s*[–—―]+\s*", ", ", text)
 			# Typographic quotes and friends; see _v2PunctTable for why these must
 			# not reach a v2 engine ("O diaeresis" announcements).
@@ -904,7 +945,7 @@ class SynthDriver(SynthDriver):
 			if player is not None and nextPlayer is not player:
 				player.idle()
 			player = nextPlayer
-			if engine.helper is not None:
+			if engine.outOfProcess:
 				self._speakRun_helper(engine, text, player)
 			else:
 				self._speakRun_dll(engine, text, player)
@@ -921,28 +962,26 @@ class SynthDriver(SynthDriver):
 		log.debug("BSTDBG speakBg idle done")
 
 	def _speakRun_dll(self, engine, text, player):
-		gain = self._volumeGainFactor(engine.langId) if engine.cmdMode == "none" else None
 		@bst_async_callback
 		def on_audio(data, size, user):
 			if not self.speaking: return False
-			if gain is not None:
-				chunk = self._scaleChunk(ctypes.string_at(data, size), gain)
-				player.feed(chunk, len(chunk))
-			else:
-				player.feed(data, size)
+			player.feed(data, size)
 			return True
 		txt = text.translate(self.table).encode(engine.encoding, 'replace')
+		self.dll.bst_set_output_gain(c_void_p(engine.handle), c_float(self._volumeGainFactor(engine.langId)))
 		self.dll.bst_speak_async(engine.handle, on_audio, None, txt, -1, 0, c_float(self._rateMultiplier(engine.langId)), 0)
 
 	def _speakRun_helper(self, engine, text, player):
-		# Restart helper if it died unexpectedly.
-		if engine.helper.poll() is not None and not engine.restartHelper():
+		# Restart the helper if it died unexpectedly, or if an earlier restart failed
+		# and left none (that engine stays silent until a restart succeeds).
+		helper = engine.helper
+		if (helper is None or helper.poll() is not None) and not engine.restartHelper():
 			return
 		txt = text.translate(self.table).encode(engine.encoding, 'replace')
 		rate_mult = self._rateMultiplier(engine.langId)
-		gain = self._volumeGainFactor(engine.langId) if engine.cmdMode == "none" else None
+		gain = self._volumeGainFactor(engine.langId)
 		log.debug(f"BSTDBG speakBg start lang={engine.langId} len={len(txt)} mult={rate_mult}")
-		if not engine.sendSpeak(txt, rate_mult):
+		if not engine.sendSpeak(txt, rate_mult, gain):
 			return
 		# Read audio chunks until end-of-utterance sentinel (chunk_len == 0).
 		fed = discarded = 0
@@ -959,8 +998,6 @@ class SynthDriver(SynthDriver):
 				log.debug("BSTDBG speakBg helper eof mid-chunk")
 				break
 			if self.speaking:
-				if gain is not None:
-					chunk = self._scaleChunk(chunk, gain)
 				player.feed(chunk, len(chunk))
 				fed += len(chunk)
 			else:
@@ -977,9 +1014,11 @@ class SynthDriver(SynthDriver):
 		synthDoneSpeaking.notify(synth=self)
 
 	def _stopEngines(self):
-		for engine in list(self._engines.values()):
+		with self._enginesLock:
+			engines = list(self._engines.values())
+			self._engines.clear()
+		for engine in engines:
 			engine.close()
-		self._engines.clear()
 
 	def terminate(self):
 		# Remember this language's parameters for next session before shutting down.
@@ -991,7 +1030,7 @@ class SynthDriver(SynthDriver):
 		# mid-utterance, the background thread is blocked reading that helper's stdout,
 		# and joining it first would deadlock NVDA (observed as a lockup when switching
 		# synthesizers). Killing the helper gives that read EOF.
-		for engine in list(self._engines.values()):
+		for engine in self._loadedEngines():
 			engine.kill()
 		self.bgThread.join()
 		self._stopEngines()
@@ -1014,7 +1053,7 @@ class SynthDriver(SynthDriver):
 			player.stop()
 		# Any loaded engine could be the one mid-utterance; the cancel is cheap and a
 		# no-op for the idle ones.
-		for engine in list(self._engines.values()):
+		for engine in self._loadedEngines():
 			engine.cancel()
 
 	def pause(self, switch):

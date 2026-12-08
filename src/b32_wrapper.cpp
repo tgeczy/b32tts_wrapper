@@ -1,7 +1,7 @@
 // Wrapper around Bestspeech/keynote gold to support speaking to a memory buffer instead of waveout. Various constants/parameters/etc are taken from @rommix0's bst.h.
 // This is released into the public domain.
 
-#include <math.h> // expf for the v2 tone correction shelf
+#include <math.h> // tanhf for the output gain's soft limiter
 #include <stdio.h> // _snprintf
 #include <windows.h>
 #include "b32_wrapper.h"
@@ -95,8 +95,6 @@ MMRESULT WINAPI waveOutOpenHook(LPHWAVEOUT outptr, UINT device, LPCWAVEFORMATEX 
 	// build that told the truth. All v2 output is therefore played at 10800 (wav
 	// headers, the helper handshake and sonic all follow).
 	winmm_hooked_state->sample_rate = winmm_hooked_state->is_v2? 10800 : format->nSamplesPerSec;
-	winmm_hooked_state->bass_lp = 0.0f;
-	winmm_hooked_state->bass_a = 0.0f; // Set below if the tone shelf is wanted.
 	// Now that the true output format is known, bring the sonic stream in line with it. The v2 language dlls don't all share one sample rate, so this can't be hardcoded.
 	if (winmm_hooked_state->sonic_stream && sonicGetSampleRate(winmm_hooked_state->sonic_stream) != winmm_hooked_state->sample_rate) sonicSetSampleRate(winmm_hooked_state->sonic_stream, winmm_hooked_state->sample_rate);
 	if (!winmm_hooked_state->sonic_stream && winmm_hooked_state->pending_rate_multiplier != 1.0f) winmm_hooked_state->sonic_stream = sonicCreateStream(winmm_hooked_state->sample_rate, 1);
@@ -119,17 +117,22 @@ inline void waveOutput(short* data, DWORD data_len) {
 	// end-of-utterance sentinel, so passing one through would truncate speech and
 	// desync the stream.
 	if (!data_len) return;
-	if (winmm_hooked_state->bass_a > 0.0f) {
-		// The v2 tone correction shelf; see waveOutOpenHook for the rationale. Runs
-		// after sonic so filter state stays continuous over an utterance's chunks.
-		float lp = winmm_hooked_state->bass_lp, a = winmm_hooked_state->bass_a;
+	float gain = winmm_hooked_state->output_gain;
+	if (gain > 0.0f && (gain < 0.995f || gain > 1.005f)) {
+		// Software volume for engines that can't take a gain command (the v2 builds
+		// that read commands aloud). Boosts would hard clip on loud passages, so
+		// anything past the knee is bent smoothly toward full scale instead.
+		const float knee = 24576.0f, headroom = 32767.0f - knee;
 		DWORD n = data_len / sizeof(short);
 		for (DWORD i = 0; i < n; i++) {
-			lp += a * ((float)data[i] - lp);
-			float y = (float)data[i] - 0.369f * lp; // 0.369 = 1 - 10^(-4/20), a -4db cut
-			data[i] = (short)(y < -32768.0f? -32768.0f : (y > 32767.0f? 32767.0f : y));
+			float y = (float)data[i] * gain;
+			float m = fabsf(y);
+			if (m > knee) {
+				m = knee + headroom * tanhf((m - knee) / headroom);
+				y = y < 0.0f? -m : m;
+			}
+			data[i] = (short)y;
 		}
-		winmm_hooked_state->bass_lp = lp;
 	}
 	if (winmm_hooked_state->async_callback) {
 		if (!winmm_hooked_state->async_callback((char*)data, data_len, winmm_hooked_state->async_callback_user)) {
@@ -257,6 +260,7 @@ inline bst_state* bst_init_from_hmodule(HMODULE hmod) {
 	s->sonic_stream = nullptr; // We'll create this the first time a rate multiplier is applied.
 	s->sample_rate = 11025;
 	s->pending_rate_multiplier = 1.0f;
+	s->output_gain = 1.0f;
 	if (!s->bstCreate || !s->TtsWav) {
 		// Not a classic engine; try the 2006 language dll interface before giving up.
 		if (bst_v2_setup(s)) return s;
@@ -362,4 +366,7 @@ b32w_export int bst_get_sample_rate(bst_state* s) {
 }
 b32w_export bool bst_is_v2(bst_state* s) {
 	return s && s->is_v2;
+}
+b32w_export void bst_set_output_gain(bst_state* s, float gain) {
+	if (s) s->output_gain = gain > 0.0f? gain : 1.0f;
 }

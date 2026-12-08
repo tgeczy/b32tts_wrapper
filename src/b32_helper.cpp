@@ -6,7 +6,10 @@
 // wrapper detects the flavor from the dll's exports.
 //
 // === stdin protocol (binary, little-endian) ===
-//   SPEAK command  : [uint32 text_len (> 0)] [float32 rate_mult] [text_len bytes]
+//   SPEAK command  : [uint32 text_len (> 0)] [float32 rate_mult] [float32 gain]
+//                    [text_len bytes]
+//                    gain is a linear software gain on the output (1 = none),
+//                    for engines whose ~g gain command can't be used.
 //                    Text bytes are windows-1252 for the classic engine and
 //                    utf-8 for v2 language dlls.
 //   CANCEL command : [uint32 = 0]
@@ -45,6 +48,7 @@ struct PendingCmd {
     char*    text;
     uint32_t text_len;
     float    rate_mult;
+    float    gain;
     bool     valid;
 };
 
@@ -110,8 +114,8 @@ static DWORD WINAPI stdin_reader(LPVOID /*unused*/)
             continue;
         }
 
-        float rate_mult = 1.0f;
-        if (!read_exact(stdin, &rate_mult, sizeof(float))) {
+        float params[2] = { 1.0f, 1.0f }; // rate_mult, gain
+        if (!read_exact(stdin, params, sizeof(params))) {
             g_quit = true;
             SetEvent(g_cmd_event);
             return 0;
@@ -134,7 +138,8 @@ static DWORD WINAPI stdin_reader(LPVOID /*unused*/)
         }
         g_pending.text     = text;
         g_pending.text_len = text_len;
-        g_pending.rate_mult = rate_mult;
+        g_pending.rate_mult = params[0];
+        g_pending.gain     = params[1];
         g_pending.valid    = true;
         LeaveCriticalSection(&g_pending_cs);
 
@@ -189,6 +194,7 @@ int main(int argc, const char** argv)
         if (!cmd.valid) continue;
 
         g_cancel = false;
+        bst_set_output_gain(state, cmd.gain);
         bst_speak_async(state, audio_cb, nullptr, cmd.text, -1, 0, cmd.rate_mult, 0);
         delete[] cmd.text;
 
