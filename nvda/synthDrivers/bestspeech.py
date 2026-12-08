@@ -1164,10 +1164,13 @@ class SynthDriver(SynthDriver):
 			digits = m.group(0)
 			# A number written with a leading zero is a code, not a quantity (a zip
 			# code, a part number), and grouping it through int() dropped the zeros:
-			# "02134" was sent as "2,134". Past 18 digits it is not a quantity anyone
-			# reads as one either, and past 4300 int() refuses the string outright,
-			# which raised out of speak(). Both are left exactly as written.
-			if digits[0] == "0" or len(digits) > 18:
+			# "02134" was sent as "2,134". Past 16 digits it is not a quantity anyone
+			# reads as one either (it is a post or status id in a link), and the
+			# classic engine can't take it grouped: from 17 digits up a grouped number
+			# makes it drop the whole rest of the utterance, so "re: <link to a
+			# status>" was read as just "re". Ungrouped it reads fine. Past 4300
+			# int() would also refuse the string outright. Both are left as written.
+			if digits[0] == "0" or len(digits) > 16:
 				return digits
 			grouped = format(int(digits), ",")
 			return grouped if sep == "," else grouped.replace(",", sep)
