@@ -17,6 +17,7 @@ import winUser
 from autoSettingsUtils.driverSetting import DriverSetting, BooleanDriverSetting, NumericDriverSetting
 from autoSettingsUtils.utils import StringParameterInfo
 from . import _bst_numbers
+from . import _bst_translit
 import re
 import unicodedata
 import inspect
@@ -1268,9 +1269,19 @@ class SynthDriver(SynthDriver):
 		spoken = False
 		char_mode_on = charMode
 		pitch_modified = False
+		# Russian and Greek drop Latin letters silently; their text is rewritten in the
+		# engine's own alphabet (see _bst_translit). Done per text item, before the
+		# commands are joined in, since the commands are Latin letters too.
+		translitLang = _baseLanguage(langId) if _bst_translit.hasRules(_baseLanguage(langId)) else None
 		for item in items:
 			if isinstance(item, str):
 				spoken = spoken or bool(item.strip())
+				if translitLang:
+					item, changed = _bst_translit.transliterate(item, translitLang, spell=char_mode_on)
+					# A spelled Latin letter arrives as its letter name ("эйч" for h),
+					# which the engine's spelling mode would spell again letter by letter.
+					if changed and char_mode_on and useCommands:
+						lst.append("~n1,0]")
 				lst.append(item)
 				if char_mode_on:
 					if useCommands: lst.append("~n1,0]")
