@@ -197,6 +197,29 @@ _v2PunctTable = str.maketrans({
 	"‐": "-", "‑": "-", "‒": "-", "−": "-",
 })
 
+# The Russian frontend (every build, 2006 and 2005 alike) mishandles round and curly
+# brackets. A closing ")" or "}" ends the utterance there, so everything after it is
+# dropped ("слово) тест" is spoken as just "слово"), and it also makes the engine ignore
+# the inline commands of the NEXT Say_TTS call: that call is spoken at the engine's
+# defaults (its own rate, pitch and gain), and the one after it is normal again. While
+# navigating English interface text with Russian selected, which is full of brackets
+# ("Russian (July 2006)"), speech kept dropping to default settings and coming back.
+# Opening brackets on their own do no harm, but the two go in pairs, and a bracketed
+# aside is a pause either way, so both become commas; square brackets are read
+# correctly and are left alone. Applied to text items only, never to the driver's own
+# "~...]" commands. Measured with every Russian build: no truncation, and the call
+# after is byte identical to one with no bracket before it.
+_rusBracketRe = re.compile(r"\s*[(){}]+\s*")
+_doubleCommaRe = re.compile(r",(?:\s*,)+")
+_commaBeforeStopRe = re.compile(r",\s*(?=[.!?;:]|$)")
+
+def _rusSafeBrackets(text):
+	if not any(c in text for c in "(){}"):
+		return text
+	text = _rusBracketRe.sub(", ", text)
+	text = _doubleCommaRe.sub(",", text)
+	return _commaBeforeStopRe.sub("", text)
+
 # Words whose apostrophe-s is a contraction of "is" or "has", which the v2 normalizer
 # already expands correctly; see the possessive rewrite in _buildRun.
 _isContractions = frozenset((
@@ -1446,8 +1469,13 @@ class SynthDriver(SynthDriver):
 		# engine's own alphabet (see _bst_translit). Done per text item, before the
 		# commands are joined in, since the commands are Latin letters too.
 		translitLang = _baseLanguage(langId) if _bst_translit.hasRules(_baseLanguage(langId)) else None
+		rusBrackets = _baseLanguage(langId) == "rus"
 		for item in items:
 			if isinstance(item, str):
+				# See _rusSafeBrackets: a ")" would cut this utterance short and put the
+				# next one on the engine's default settings.
+				if rusBrackets:
+					item = _rusSafeBrackets(item)
 				spoken = spoken or bool(item.strip())
 				if translitLang:
 					item, changed = _bst_translit.transliterate(item, translitLang, spell=char_mode_on)
