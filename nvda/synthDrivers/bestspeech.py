@@ -111,6 +111,33 @@ def _baseLanguage(langId):
 	# "eng_200506" -> "eng": the language a dated build speaks.
 	return langId.partition("_")[0]
 
+# A stretch of Latin text inside text in another script: one or more Latin words, each
+# possibly carrying digits and the joiners of names, addresses and links ("mp3",
+# "nvaccess.org", "https://example.com/a_b"), separated by spaces, with any closing
+# punctuation. Numbers standing alone are not part of it; the surrounding language
+# reads those.
+_latinWord = r"[A-Za-zÀ-ɏ][A-Za-zÀ-ɏ0-9]*(?:[._\-@/:'&+]+[A-Za-zÀ-ɏ0-9]+)*"
+_latinStretch = re.compile(r"(?:%s)(?:[ \t]+(?:%s))*[.,;:!?)]*" % (_latinWord, _latinWord))
+
+def _splitLatin(text):
+	# Splits text into (isLatin, part) pieces in order. A Latin letter touching a letter
+	# of another script (a Latin "c" typed into a Cyrillic word) is not a Latin
+	# stretch; it stays where it is for the transliteration to deal with.
+	parts = []
+	pos = 0
+	for m in _latinStretch.finditer(text):
+		start, end = m.span()
+		coreEnd = start + len(m.group(0).rstrip(".,;:!?)"))
+		if (start > 0 and text[start - 1].isalpha()) or (coreEnd < len(text) and text[coreEnd].isalpha()):
+			continue
+		if start > pos:
+			parts.append((False, text[pos:start]))
+		parts.append((True, text[start:end]))
+		pos = end
+	if pos < len(text):
+		parts.append((False, text[pos:]))
+	return parts
+
 _monthNames = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
 
 def _dllBuildDate(path):
@@ -649,7 +676,10 @@ class SynthDriver(SynthDriver):
 		DriverSetting("excitation", "&Excitation", defaultVal="3", availableInSettingsRing=True),
 		BooleanDriverSetting("numberProcessing", "&Number Processing", defaultVal=False),
 		BooleanDriverSetting("abbreviations", "&Abbreviations", defaultVal=True),
-		BooleanDriverSetting("phrasePrediction", "&Phrase Prediction", defaultVal=True)
+		BooleanDriverSetting("phrasePrediction", "&Phrase Prediction", defaultVal=True),
+		# Only offered on the languages whose engine has no Latin letters (see
+		# _get_supportedSettings and _latinEngineFor).
+		BooleanDriverSetting("latinvoice", "English voice for Latin te&xt", defaultVal=True)
 	)
 	# Settings that do nothing for a given command mode are hidden from the dialog and
 	# the settings ring. For "none" languages, rate still works (via sonic), volume
@@ -665,9 +695,17 @@ class SynthDriver(SynthDriver):
 		return languages[getattr(self, "_bstLanguage", "classic")][4]
 
 	def _get_supportedSettings(self):
-		dead = self._deadSettingsByMode[self._currentCmdMode()]
-		if not dead:
+		# While NVDA is loading settings into us, every setting counts as supported.
+		# NVDA takes this list once, builds its config spec from it and loads from it,
+		# and at startup it does so before the saved language is restored, while the
+		# driver is still on its default one. A setting offered only on some languages
+		# would otherwise get no spec and never be loaded: turned off, it would be on
+		# again after every restart, and read back later as untyped text.
+		if getattr(self, "_loadingSettings", False):
 			return self._allSupportedSettings
+		dead = self._deadSettingsByMode[self._currentCmdMode()]
+		if not _bst_translit.hasRules(_baseLanguage(getattr(self, "_bstLanguage", "classic"))):
+			dead = dead + ("latinvoice",)
 		return tuple(s for s in self._allSupportedSettings if s.id not in dead)
 	supportedNotifications = {synthIndexReached, synthDoneSpeaking}
 	supportedCommands = {PitchCommand, CharacterModeCommand, IndexCommand, LangChangeCommand} | ({BreakCommand} if BreakCommand else set())
@@ -747,6 +785,7 @@ class SynthDriver(SynthDriver):
 		self.numberProcessing = False
 		self.abbreviations = True
 		self._phrasePrediction = True
+		self._latinVoice = True
 		self.table = str.maketrans("\u2019", "'")
 		self.canceled = False
 		# Counts cancels; see cancel and _Utterance.
@@ -952,10 +991,28 @@ class SynthDriver(SynthDriver):
 		# On the very first load of this driver NVDA saves the defaults and never calls
 		# loadSettings, so profile snapshots stayed suppressed for that whole session
 		# and nothing set per language was remembered. Lift the suppression here too.
+		self._loadingSettings = True
 		try:
 			super().initSettings()
 		finally:
+			self._loadingSettings = False
 			self._suppressProfileSnapshot = False
+		self._refreshSettingsRing()
+
+	def _refreshSettingsRing(self):
+		# Rebuilds NVDA's synth settings ring from the settings the current language
+		# really has. Needed after a language change, and after NVDA has loaded
+		# settings: it rebuilds the ring itself during the load, at a moment when the
+		# driver is reporting every setting (see _get_supportedSettings).
+		if self._loadingSettings:
+			return
+		try:
+			import globalVars
+			ring = getattr(globalVars, "settingsRing", None)
+			if ring is not None:
+				ring.updateSupportedSettings(self)
+		except Exception:
+			log.debug("bestspeech: could not refresh synth settings ring", exc_info=True)
 
 	def loadSettings(self, onlyChanged = False):
 		# We can probably remove this in a bit, we override this to make sure people's excitation setting doesn't break across addon versions.
@@ -964,6 +1021,7 @@ class SynthDriver(SynthDriver):
 			super().loadSettings(onlyChanged)
 		finally:
 			self._loadingSettings = False
+		self._refreshSettingsRing()
 		if self.excitation == "0": self.excitation = "3"
 		self._suppressProfileSnapshot = False
 
@@ -1087,6 +1145,29 @@ class SynthDriver(SynthDriver):
 	def _get_phrasePrediction(self):
 		return self._phrasePrediction
 
+	def _set_latinvoice(self, val):
+		# Tolerates a value that arrives as text from a config file.
+		if isinstance(val, str):
+			val = val.strip().lower() not in ("", "false", "0", "no", "off")
+		self._latinVoice = bool(val)
+
+	def _get_latinvoice(self):
+		return self._latinVoice
+
+	def _latinEngineFor(self, langId):
+		# The language whose engine speaks the Latin stretches of text for langId, or
+		# None if langId reads Latin itself, the user turned this off, or there is no
+		# English dll to do it. A v2 English build is preferred over the classic
+		# engine: it shares the other v2 engines' sample rate, so the words flow
+		# through one audio player with no wait at each change of engine.
+		if not self._latinVoice or not _bst_translit.hasRules(_baseLanguage(langId)):
+			return None
+		english = [l for l in self._availableBstLanguages if languages[l][2] == "en"]
+		for l in english:
+			if l != "classic":
+				return l
+		return english[0] if english else None
+
 	def _set_bstlanguage(self, vl):
 		if vl not in self._availableBstLanguages or vl == self._bstLanguage:
 			return
@@ -1114,13 +1195,7 @@ class SynthDriver(SynthDriver):
 		# without a poke it keeps offering settings the new language just hid (e.g.
 		# headsize on a v2 language). The dialog reads supportedSettings fresh and is
 		# refreshed by our StringDriverSettingChanger patch; the ring needs this.
-		try:
-			import globalVars
-			ring = getattr(globalVars, "settingsRing", None)
-			if ring is not None:
-				ring.updateSupportedSettings(self)
-		except Exception:
-			log.debug("bestspeech: could not refresh synth settings ring", exc_info=True)
+		self._refreshSettingsRing()
 		# Warming up the new language's engine runs on the background thread, where all
 		# other engine access happens, so we can never load a dll under an in-progress
 		# utterance. The engine we were using stays loaded and is reused if the user (or
@@ -1156,6 +1231,12 @@ class SynthDriver(SynthDriver):
 		# a French document doesn't jump off whichever English engine the user chose.
 		if languages[self._bstLanguage][2] == base:
 			return self._bstLanguage
+		# Where Latin stretches already go to an English engine, English text that NVDA
+		# marks as such goes to the same one, so there is one English voice, not two.
+		if base == "en":
+			latinLang = self._latinEngineFor(self._bstLanguage)
+			if latinLang is not None:
+				return latinLang
 		for langId in self._availableBstLanguages:
 			if languages[langId][2] == base:
 				return langId
@@ -1266,17 +1347,47 @@ class SynthDriver(SynthDriver):
 		# Automatic language switching hands us LangChangeCommands part way through the
 		# sequence. Split it into runs of a single engine language; each run is built and
 		# synthesized on its own engine, in order, by the background thread.
+		#
+		# The Russian and Greek engines have no Latin letters at all. Unless that is
+		# turned off, the Latin stretches of their text are split off the same way and
+		# go to an English engine (see _latinEngineFor), so a program's name or a link
+		# inside a Russian sentence is spoken by the English voice at the same rate
+		# and pitch. Whatever Latin still reaches such an engine is transliterated in
+		# _buildRun, as before.
 		runs = []
-		langId = self._bstLanguage
+		langId = self._bstLanguage   # the language NVDA's commands have selected
+		runLang = langId             # the engine the run being collected goes to
+		latinLang = self._latinEngineFor(langId)
 		items = []
 		for item in speechSequence:
 			if isinstance(item, LangChangeCommand):
-				newLangId = self._languageForNvdaLang(item.lang)
-				if newLangId != langId:
+				langId = self._languageForNvdaLang(item.lang)
+				latinLang = self._latinEngineFor(langId)
+				if langId != runLang:
 					if items:
-						runs.append((langId, items))
+						runs.append((runLang, items))
 						items = []
-					langId = newLangId
+					runLang = langId
+				continue
+			if latinLang is not None and isinstance(item, str):
+				joined = False
+				for isLatin, part in _splitLatin(item):
+					# Spaces and punctuation alone stay with the engine in use, so
+					# "Word (Excel)" is one English run, not three.
+					target = latinLang if isLatin else (langId if any(ch.isalnum() for ch in part) else runLang)
+					if target != runLang:
+						if items:
+							runs.append((runLang, items))
+							items = []
+						runLang = target
+						joined = False
+					# Pieces of this one string that stay on one engine are put back
+					# together as they were written.
+					if joined:
+						items[-1] += part
+					else:
+						items.append(part)
+						joined = True
 				continue
 			if BreakCommand is not None and isinstance(item, BreakCommand):
 				# A pause of a given length, e.g. the wait NVDA puts between a
@@ -1285,13 +1396,13 @@ class SynthDriver(SynthDriver):
 				# speech thread plays silence between the two halves. It used to be
 				# dropped, which ran the two together.
 				if items:
-					runs.append((langId, items))
+					runs.append((runLang, items))
 					items = []
 				runs.append((None, item.time))
 				continue
 			items.append(item)
 		if items or not runs:
-			runs.append((langId, items))
+			runs.append((runLang, items))
 		batch = []
 		charMode = False
 		for runLang, runItems in runs:
