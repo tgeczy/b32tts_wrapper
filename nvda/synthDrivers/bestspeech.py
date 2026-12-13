@@ -148,6 +148,11 @@ profileParams = ("voice", "rate", "rateBoost", "pitch", "inflection", "volume", 
 # v2 dlls are much quieter (Russian peaks below 20 percent of full scale) and want 100.
 languageDefaults = {"classic": {"volume": 85}}
 v2LanguageDefaults = {"volume": 100}
+# The lowest total of gain and unvoiced gain commands sent to a v2 engine, and what one
+# step of the gain command is worth in decibels (0.75 to 0.77 measured on English and
+# German, against the 1 its documentation implies); see SynthDriver._engineGains.
+_v2GainFloor = -24
+_gainStepDb = 0.76
 
 # The v2 frontends convert wide text to narrow bytes through the system codepage and
 # then read those bytes against their DOS-era internal tables, so typographic
@@ -888,17 +893,47 @@ class SynthDriver(SynthDriver):
 			volume += -12 if langId == "classic" else 12
 		return max(minVolume, min(maxVolume, volume))
 
+	def _engineGains(self, langId):
+		# How the volume and unvoiced volume settings reach one engine: the value for
+		# its ~g gain command, the value for its ~u unvoiced gain command, and the
+		# linear software gain the wrapper applies to its output on top (in C, soft
+		# limited near full scale so a boost can't hard clip).
+		#
+		# For "none" command mode languages the commands can't be used at all, so the
+		# whole volume setting is software gain, following the curve the gain command
+		# would (the volume parameter spans -68 to +12). The classic engine takes both
+		# commands as they are.
+		#
+		# The v2 engines take them too, but only down to a point: once gain and
+		# unvoiced gain add up to too little, their output breaks into bursts of
+		# full-scale static, louder than anything at full volume. Mapped on a long text
+		# per build: English, Hebrew and Russian break from a total of -40, German and
+		# French from -44, the rest from -48. At the default unvoiced volume that was
+		# a volume slider of 35 percent and below; at volume 0 a third of the audio
+		# was static. The floor sits well clear of that: at -24 and -28 every build
+		# was free of bursts over ten minutes and more of text, with four voices and
+		# three rates, and English also with every excitation. So the engine's gain is
+		# never sent lower than keeps the total at _v2GainFloor, and what is left of
+		# the volume setting is taken off afterwards as software gain, at the measured
+		# worth of one gain step.
+		# The slider still goes all the way down, the balance between voiced and
+		# unvoiced sound stays as set, and only when gain is already at its top is
+		# the unvoiced gain itself held up.
+		mode = languages[langId][4]
+		volume = self._volumeParam(langId)
+		unvoiced = self._unvoicedVolume
+		if mode == "none":
+			return volume, unvoiced, 10.0 ** (volume / 20.0)
+		if mode != "tilde":
+			return volume, unvoiced, 1.0
+		gain = min(maxVolume, max(volume, _v2GainFloor - unvoiced))
+		unvoiced = max(unvoiced, _v2GainFloor - gain)
+		factor = 10.0 ** ((volume - gain) * _gainStepDb / 20.0) if gain > volume else 1.0
+		return gain, unvoiced, factor
+
 	def _volumeGainFactor(self, langId):
-		# For "none" command mode languages the ~g gain command can't be used, so the
-		# volume setting is applied as software gain on the pcm instead, following the
-		# same db curve the engine's gain command uses (the volume parameter spans -68
-		# to +12 db). This keeps their loudness in line with the other languages, where
-		# e.g. 100 percent volume means a +12 db engine boost. The wrapper applies it
-		# (in C, soft limited near full scale so the boost can't hard clip); every other
-		# command mode gets 1.0, since its volume travels as the ~g command.
-		if languages[langId][4] != "none":
-			return 1.0
-		return 10.0 ** (self._volumeParam(langId) / 20.0)
+		# The software gain for a language at the current settings; see _engineGains.
+		return self._engineGains(langId)[2]
 
 	def initSettings(self):
 		# On the very first load of this driver NVDA saves the defaults and never calls
@@ -1211,7 +1246,7 @@ class SynthDriver(SynthDriver):
 			# NVDA has already registered this utterance's indexes and is waiting for
 			# them, so whatever went wrong preparing the text, they still get reported.
 			log.error("bestspeech: could not prepare an utterance", exc_info=True)
-			batch = [(self._bstLanguage, None, [item.index for item in speechSequence if isinstance(item, IndexCommand)])]
+			batch = [(self._bstLanguage, None, [item.index for item in speechSequence if isinstance(item, IndexCommand)], 1.0)]
 		self._queue(self._speakBg, batch, gen)
 
 	def _buildBatch(self, speechSequence):
@@ -1249,10 +1284,10 @@ class SynthDriver(SynthDriver):
 		for runLang, runItems in runs:
 			if runLang is None:
 				# A pause; its "text" is the length in milliseconds.
-				batch.append((None, runItems, []))
+				batch.append((None, runItems, [], 1.0))
 				continue
-			text, idx, charMode = self._buildRun(runLang, runItems, charMode)
-			batch.append((runLang, text, idx))
+			text, idx, charMode, outputGain = self._buildRun(runLang, runItems, charMode)
+			batch.append((runLang, text, idx, outputGain))
 		return batch
 
 	def _buildRun(self, langId, items, charMode=False):
@@ -1324,16 +1359,19 @@ class SynthDriver(SynthDriver):
 			text = _bst_numbers.localizeNumbers(text, _baseLanguage(langId), self._numberProcessing)
 		elif self._numberProcessing:
 			text = self._formatNumbers(text, langId)
-		volume = self._volumeParam(langId)
+		# The gain commands and the software gain that completes them are worked out
+		# together, here, and travel with the run: the two only add up to the volume
+		# setting as a pair, and the run is spoken later, on another thread.
+		volume, unvoiced, outputGain = self._engineGains(langId)
 		if cmdMode == "classic":
-			text = f"~r{self._rate}]~e{self._excitation}]~v{self.headsize}]~f{self._pitch}]~g{volume}]~u{self._unvoicedVolume}]~h{self._inflection}]{text} ~|"
+			text = f"~r{self._rate}]~e{self._excitation}]~v{self.headsize}]~f{self._pitch}]~g{volume}]~u{unvoiced}]~h{self._inflection}]{text} ~|"
 		elif cmdMode == "tilde":
 			# These dlls ignore ~v (headsize) and ~h (inflection); don't send them at all,
 			# so values lingering in nvda.ini from classic sessions can never leak in here.
-			text = f"~r{self._rate}]~e{self._excitation}]~f{self._pitchValue()}]~g{volume}]~u{self._unvoicedVolume}]{text} ~|"
+			text = f"~r{self._rate}]~e{self._excitation}]~f{self._pitchValue()}]~g{volume}]~u{unvoiced}]{text} ~|"
 		# "none" mode: plain text only. Rate is applied via sonic in the speak path and
 		# volume via the player; anything else would be read aloud or vocalized as junk.
-		return (text if spoken else None), idx, char_mode_on
+		return (text if spoken else None), idx, char_mode_on, outputGain
 
 	# The engine's measured ~r response (speed factor relative to ~r0), identical within
 	# a few percent on the classic and v2 builds. The documented "percentage of normal
@@ -1369,7 +1407,7 @@ class SynthDriver(SynthDriver):
 	def _speakBg(self, batch, gen=None):
 		if gen is None:
 			gen = self._cancelGen
-		utt = _Utterance(self, gen, [index for langId, text, idx in batch for index in idx])
+		utt = _Utterance(self, gen, [index for run in batch for index in run[2]])
 		if utt.cancelled():
 			if gen in self._selfCancelled:
 				utt.settle()
@@ -1400,8 +1438,8 @@ class SynthDriver(SynthDriver):
 		# each rate has its own player and the previous one is drained before the next
 		# starts, or the two halves of the sentence would play over each other.
 		# As a dirty hack to make indent nav beeps mostly work, indicate that we've reached the first index immedietly.
-		if sum(len(idx) for langId, text, idx in batch) > 1:
-			for langId, text, idx in batch:
+		if sum(len(run[2]) for run in batch) > 1:
+			for langId, text, idx, outputGain in batch:
 				if idx:
 					utt.report(idx[:1])
 					break
@@ -1410,7 +1448,7 @@ class SynthDriver(SynthDriver):
 		# handed to a player that has: one that isn't playing never calls back.
 		fed = False
 		pendingIdx = []
-		for langId, text, idx in batch:
+		for langId, text, idx, outputGain in batch:
 			if utt.cancelled(): return
 			if langId is None:
 				# A pause. One before any speech goes on the selected language's player.
@@ -1434,7 +1472,7 @@ class SynthDriver(SynthDriver):
 				if utt.cancelled(): return
 				fed = False
 			player = nextPlayer
-			if self._speakRun(engine, text, player, utt):
+			if self._speakRun(engine, text, player, utt, outputGain):
 				fed = True
 			if utt.cancelled(): return
 			if pendingIdx:
@@ -1501,14 +1539,14 @@ class SynthDriver(SynthDriver):
 		else:
 			player.feed(data)
 
-	def _speakRun(self, engine, text, player, utt):
+	def _speakRun(self, engine, text, player, utt, outputGain):
 		# Synthesizes one run on its engine and feeds the player. Returns True if any
 		# audio was fed.
 		if engine.outOfProcess:
-			return self._speakRun_helper(engine, text, player, utt)
-		return self._speakRun_dll(engine, text, player, utt)
+			return self._speakRun_helper(engine, text, player, utt, outputGain)
+		return self._speakRun_dll(engine, text, player, utt, outputGain)
 
-	def _speakRun_dll(self, engine, text, player, utt):
+	def _speakRun_dll(self, engine, text, player, utt, outputGain):
 		fed = [False]
 		fault = []
 		@bst_async_callback
@@ -1524,13 +1562,13 @@ class SynthDriver(SynthDriver):
 				return False
 			return True
 		txt = _encodeFor(engine, text.translate(self.table))
-		self.dll.bst_set_output_gain(c_void_p(engine.handle), c_float(self._volumeGainFactor(engine.langId)))
+		self.dll.bst_set_output_gain(c_void_p(engine.handle), c_float(outputGain))
 		self.dll.bst_speak_async(engine.handle, on_audio, None, txt, -1, 0, c_float(self._rateMultiplier(engine.langId)), 0)
 		if fault:
 			raise fault[0]
 		return fed[0]
 
-	def _speakRun_helper(self, engine, text, player, utt):
+	def _speakRun_helper(self, engine, text, player, utt, outputGain):
 		# Restart the helper if it died unexpectedly, or if an earlier restart failed
 		# and left none (that engine stays silent until a restart succeeds).
 		helper = engine.helper
@@ -1538,7 +1576,7 @@ class SynthDriver(SynthDriver):
 			return False
 		txt = _encodeFor(engine, text.translate(self.table))
 		rate_mult = self._rateMultiplier(engine.langId)
-		gain = self._volumeGainFactor(engine.langId)
+		gain = outputGain
 		log.debug(f"BSTDBG speakBg start lang={engine.langId} len={len(txt)} mult={rate_mult}")
 		if not engine.sendSpeak(txt, rate_mult, gain):
 			return False
@@ -1655,7 +1693,7 @@ class SynthDriver(SynthDriver):
 		if current is not None:
 			current.settle()
 		for func, args, kwargs in dropped:
-			_Utterance(self, gen, [index for langId, text, idx in args[0] for index in idx]).settle()
+			_Utterance(self, gen, [index for run in args[0] for index in run[2]]).settle()
 
 	def _dropSpeech(self):
 		# Cancels the utterance in progress and those queued; returns the queued ones.
