@@ -107,6 +107,9 @@ languages = OrderedDict([
 	("spa_200506", ("Spanish", "dll_spa_200506.dll", "es", "utf-8", "tilde")),
 ])
 
+# The NVDA language codes of the languages above whose own script is not Latin.
+_nonLatinScripts = frozenset(("ru", "el", "he", "ja"))
+
 def _baseLanguage(langId):
 	# "eng_200506" -> "eng": the language a dated build speaks.
 	return langId.partition("_")[0]
@@ -364,6 +367,41 @@ def _patchVoicePanelLanguageRefresh():
 		changerCls._bestspeechLanguageRefreshPatched = True
 	except Exception:
 		log.debug("bestspeech: failed to patch voice panel language refresh", exc_info=True)
+
+def _patchVoicePanelLatinToggle():
+	# The "Language for Latin text" combo box is only offered while the checkbox above
+	# it is ticked, but NVDA's voice settings panel never rebuilds itself when a
+	# checkbox changes, so the combo box would only appear or vanish after the dialog
+	# was reopened. NVDA's own handler for the checkbox (bound in
+	# _makeBooleanSettingControl) calls Skip and then stores the new value; for this
+	# driver's checkbox only, bind a second handler that, once that has happened,
+	# refreshes the panel the same way a language change does. The panel shows a
+	# hidden control again when its setting comes back (_updateValueForControl).
+	try:
+		import wx
+		import gui.settingsDialogs as sd
+		mixin = getattr(sd, "AutoSettingsMixin", None)
+		if mixin is None or getattr(mixin, "_bestspeechLatinTogglePatched", False):
+			return
+		origMake = mixin._makeBooleanSettingControl
+		def patchedMake(self, setting, settingsStorage, *args, **kwargs):
+			result = origMake(self, setting, settingsStorage, *args, **kwargs)
+			try:
+				if setting.id == "latinvoice" and getattr(settingsStorage, "name", None) == "bestspeech":
+					checkbox = getattr(self, "latinvoiceCheckbox", None)
+					updateFn = getattr(self, "updateDriverSettings", None)
+					if checkbox is not None and callable(updateFn):
+						def onToggle(evt):
+							evt.Skip()
+							wx.CallAfter(updateFn, changedSetting="latinvoice")
+						checkbox.Bind(wx.EVT_CHECKBOX, onToggle)
+			except Exception:
+				log.debug("bestspeech: could not hook the Latin text checkbox", exc_info=True)
+			return result
+		mixin._makeBooleanSettingControl = patchedMake
+		mixin._bestspeechLatinTogglePatched = True
+	except Exception:
+		log.debug("bestspeech: failed to patch the Latin text checkbox", exc_info=True)
 
 # The BGThread from espeak
 class BgThread(threading.Thread):
@@ -701,8 +739,12 @@ class SynthDriver(SynthDriver):
 		BooleanDriverSetting("abbreviations", "&Abbreviations", defaultVal=True),
 		BooleanDriverSetting("phrasePrediction", "&Phrase Prediction", defaultVal=True),
 		# Only offered on the languages whose engine has no Latin letters (see
-		# _get_supportedSettings and _latinEngineFor).
-		BooleanDriverSetting("latinvoice", "English voice for Latin te&xt", defaultVal=True)
+		# _get_supportedSettings and _latinEngineFor). The id is kept from when this
+		# was always English, so saved choices carry over.
+		BooleanDriverSetting("latinvoice", "Read Latin te&xt with another language's voice", defaultVal=True),
+		# Which language that is; offered only while the checkbox above is ticked.
+		# "auto" picks an English build, as before this setting existed.
+		DriverSetting("latinlanguage", "Lan&guage for Latin text", availableInSettingsRing=True, defaultVal="auto"),
 	)
 	# Settings that do nothing for a given command mode are hidden from the dialog and
 	# the settings ring. For "none" languages, rate still works (via sonic), volume
@@ -728,7 +770,10 @@ class SynthDriver(SynthDriver):
 			return self._allSupportedSettings
 		dead = self._deadSettingsByMode[self._currentCmdMode()]
 		if not _bst_translit.hasRules(_baseLanguage(getattr(self, "_bstLanguage", "classic"))):
-			dead = dead + ("latinvoice",)
+			dead = dead + ("latinvoice", "latinlanguage")
+		elif not getattr(self, "_latinVoice", True) or len(getattr(self, "_latinLanguages", ())) < 2:
+			# Off, or nothing to choose between.
+			dead = dead + ("latinlanguage",)
 		return tuple(s for s in self._allSupportedSettings if s.id not in dead)
 	supportedNotifications = {synthIndexReached, synthDoneSpeaking}
 	supportedCommands = {PitchCommand, CharacterModeCommand, IndexCommand, LangChangeCommand} | ({BreakCommand} if BreakCommand else set())
@@ -744,6 +789,7 @@ class SynthDriver(SynthDriver):
 	def __init__(self):
 		super().__init__()
 		_patchVoicePanelLanguageRefresh()
+		_patchVoicePanelLatinToggle()
 		self._basePath = os.path.dirname(__file__)
 		self.dll = None
 		self._wrapperLoadAttempted = False
@@ -771,6 +817,14 @@ class SynthDriver(SynthDriver):
 			# Nothing found; keep the classic entry so init proceeds (and fails loudly) the same way older addon versions did.
 			self._availableBstLanguages["classic"] = StringParameterInfo("classic", languages["classic"][0])
 		self._bstLanguage = "classic" if "classic" in self._availableBstLanguages else next(iter(self._availableBstLanguages))
+		# The languages that can speak the Latin text of a language that has no Latin
+		# letters: every present build whose own script is Latin, labelled as in the
+		# Language list. Hebrew and Japanese read Latin letters, but in their own
+		# accent, and are no better a choice than transliteration, so they're left out.
+		self._latinLanguages = OrderedDict(
+			(langId, info) for langId, info in self._availableBstLanguages.items()
+			if languages[langId][2] not in _nonLatinScripts
+		)
 		# Suppressed until loadSettings completes, so the profile of the previously used
 		# language can't be clobbered with construction defaults during startup restore.
 		self._suppressProfileSnapshot = True
@@ -813,6 +867,7 @@ class SynthDriver(SynthDriver):
 		self.abbreviations = True
 		self._phrasePrediction = True
 		self._latinVoice = True
+		self._latinLanguage = "auto"
 		self.table = str.maketrans("\u2019", "'")
 		self.canceled = False
 		# Counts cancels; see cancel and _Utterance.
@@ -1178,24 +1233,52 @@ class SynthDriver(SynthDriver):
 		# Tolerates a value that arrives as text from a config file.
 		if isinstance(val, str):
 			val = val.strip().lower() not in ("", "false", "0", "no", "off")
-		self._latinVoice = bool(val)
+		val = bool(val)
+		changed = val != self._latinVoice
+		self._latinVoice = val
+		# The language combo box comes and goes with this; the settings ring has to
+		# be told (the dialog is refreshed by _patchVoicePanelLatinToggle).
+		if changed:
+			self._refreshSettingsRing()
 
 	def _get_latinvoice(self):
 		return self._latinVoice
 
-	def _latinEngineFor(self, langId):
-		# The language whose engine speaks the Latin stretches of text for langId, or
-		# None if langId reads Latin itself, the user turned this off, or there is no
-		# English dll to do it. A v2 English build is preferred over the classic
-		# engine: it shares the other v2 engines' sample rate, so the words flow
-		# through one audio player with no wait at each change of engine.
-		if not self._latinVoice or not _bst_translit.hasRules(_baseLanguage(langId)):
-			return None
-		english = [l for l in self._availableBstLanguages if languages[l][2] == "en"]
+	def _set_latinlanguage(self, vl):
+		# Kept as given even when that build isn't present right now, so a dll that is
+		# missing for a while doesn't lose the choice; _resolvedLatinLanguage falls back.
+		self._latinLanguage = vl if isinstance(vl, str) and vl else "auto"
+
+	def _get_latinlanguage(self):
+		# The language really in use, so the combo box always shows a real entry.
+		return self._resolvedLatinLanguage() or "auto"
+
+	def _get_availableLatinlanguages(self):
+		return self._latinLanguages
+
+	def _resolvedLatinLanguage(self):
+		# The language chosen for Latin text, or if that one isn't present (or nothing
+		# was chosen), an English build as always: a v2 one before the classic engine,
+		# since it shares the other v2 engines' sample rate, so the words flow through
+		# one audio player with no wait at each change of engine. Failing English, the
+		# first Latin-script language there is.
+		if self._latinLanguage in self._latinLanguages:
+			return self._latinLanguage
+		english = [l for l in self._latinLanguages if languages[l][2] == "en"]
 		for l in english:
 			if l != "classic":
 				return l
-		return english[0] if english else None
+		if english:
+			return english[0]
+		return next(iter(self._latinLanguages), None)
+
+	def _latinEngineFor(self, langId):
+		# The language whose engine speaks the Latin stretches of text for langId, or
+		# None if langId reads Latin itself, the user turned this off, or there is no
+		# Latin-script dll to do it.
+		if not self._latinVoice or not _bst_translit.hasRules(_baseLanguage(langId)):
+			return None
+		return self._resolvedLatinLanguage()
 
 	def _set_bstlanguage(self, vl):
 		if vl not in self._availableBstLanguages or vl == self._bstLanguage:
@@ -1268,12 +1351,20 @@ class SynthDriver(SynthDriver):
 		# a French document doesn't jump off whichever English engine the user chose.
 		if languages[self._bstLanguage][2] == base:
 			return self._bstLanguage
-		# Where Latin stretches already go to an English engine, English text that NVDA
-		# marks as such goes to the same one, so there is one English voice, not two.
-		if base == "en":
-			latinLang = self._latinEngineFor(self._bstLanguage)
-			if latinLang is not None:
+		# Where Latin stretches already go to an engine of the language NVDA marks this
+		# stretch as (the English build chosen for Latin text, say), the stretch goes to
+		# that same build, so there is one voice for that language, not two.
+		latinLang = self._latinEngineFor(self._bstLanguage)
+		if latinLang is not None:
+			if languages[latinLang][2] == base:
 				return latinLang
+			# Another language was chosen for Latin text; English text still prefers a
+			# 2006 build over the classic engine here, as it did before that choice
+			# existed (see _resolvedLatinLanguage).
+			if base == "en":
+				english = [l for l in self._availableBstLanguages if languages[l][2] == "en" and l != "classic"]
+				if english:
+					return english[0]
 		for langId in self._availableBstLanguages:
 			if languages[langId][2] == base:
 				return langId
