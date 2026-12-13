@@ -52,6 +52,13 @@ struct bst_state {
 	int sample_rate; // The true output rate: what waveOutOpen declares for classic (11025), overridden to 10800 for v2 dlls (most misdeclare 10000; Russian's honest 10800 declaration and formant alignment against classic both identify the family's true rate).
 	float pending_rate_multiplier;
 	float output_gain; // Linear gain applied to delivered pcm, soft limited (bst_set_output_gain); 1 leaves audio untouched.
+	// Edge smoothing of the classic engine's output (see declick in b32_wrapper.cpp):
+	// the last samples seen, held back until it is known whether silence follows them.
+	short declick_ring[32];
+	int declick_count;    // Samples held in the ring.
+	int declick_head;     // Index of the oldest of them.
+	int declick_zero_run; // Exact-zero samples in a row up to now.
+	int declick_fade_in;  // Samples of fade-in still to apply.
 	bool v2_trim_lead;  // Strip near-silent leading edge of the current chunk's audio (chunk is not the utterance's first).
 	bool v2_trim_trail; // Strip near-silent trailing edge (more chunks follow), tightening the join.
 	bst_async_callback async_callback;

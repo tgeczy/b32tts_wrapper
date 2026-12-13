@@ -150,6 +150,83 @@ inline void waveOutput(short* data, DWORD data_len) {
 		winmm_hooked_state->audio_size += data_len;
 	}
 }
+// The classic engine switches its sound off and on with no fade. Wherever it goes
+// silent it writes exact zeros from one sample to the next, cutting the wave off
+// mid-swing, and it comes back at full strength the same way. That happens at the
+// silence inside every stop consonant and, far more often, at a 66 sample (6 ms) hole
+// the engine leaves at many of the joins between sounds: "application" has four inside
+// the word, a minute of ordinary text about 150, at every rate, voice and bit depth.
+// Each hard edge is a click, and together they are the crackle the classic voice has
+// always had and the 2006 builds, which have no such holes, do not.
+//
+// The repair leaves the timing alone and only takes the edge off: the 24 samples
+// before any run of at least 8 exact zeros are faded out, and the 16 samples after it
+// faded in (about 2 and 1.5 ms). To fade what comes before a silence the last 32
+// samples are held back until it is known what follows them, so the output runs 3 ms
+// behind the engine and the held tail is let out when the utterance ends.
+#define DECLICK_ZEROS 8
+#define DECLICK_FADE_OUT 24
+#define DECLICK_FADE_IN 16
+#define DECLICK_DELAY 32
+static float declick_out_gain[DECLICK_FADE_OUT], declick_in_gain[DECLICK_FADE_IN];
+static bool declick_ready = false;
+static void declick_reset(bst_state* s) {
+	if (!declick_ready) {
+		const float pi = 3.14159265358979f;
+		for (int k = 0; k < DECLICK_FADE_OUT; k++) declick_out_gain[k] = 0.5f * (1.0f + cosf(pi * k / DECLICK_FADE_OUT));
+		for (int k = 0; k < DECLICK_FADE_IN; k++) declick_in_gain[k] = 0.5f * (1.0f - cosf(pi * (k + 1) / DECLICK_FADE_IN));
+		declick_ready = true;
+	}
+	s->declick_count = s->declick_head = s->declick_zero_run = s->declick_fade_in = 0;
+}
+// Smooths n samples in place. Returns how many came out: the rest wait in the ring.
+static DWORD declick(bst_state* s, short* data, DWORD n) {
+	DWORD m = 0;
+	for (DWORD i = 0; i < n; i++) {
+		short x = data[i];
+		if (x == 0) {
+			if (++s->declick_zero_run == DECLICK_ZEROS) {
+				// A silence has begun. The ring ends with its first zeros; fade the
+				// sound that stopped just before them, its last sample the most.
+				int before = s->declick_count - (DECLICK_ZEROS - 1);
+				for (int j = 0; j < before && j < DECLICK_FADE_OUT; j++) {
+					short* held = &s->declick_ring[(s->declick_head + before - 1 - j) % DECLICK_DELAY];
+					*held = (short)lrintf(*held * declick_out_gain[DECLICK_FADE_OUT - 1 - j]);
+				}
+			}
+		} else {
+			if (s->declick_zero_run >= DECLICK_ZEROS) s->declick_fade_in = DECLICK_FADE_IN;
+			s->declick_zero_run = 0;
+		}
+		if (s->declick_fade_in > 0) {
+			x = (short)lrintf(x * declick_in_gain[DECLICK_FADE_IN - s->declick_fade_in]);
+			s->declick_fade_in--;
+		}
+		if (s->declick_count == DECLICK_DELAY) {
+			data[m++] = s->declick_ring[s->declick_head];
+			s->declick_ring[s->declick_head] = x;
+			s->declick_head = (s->declick_head + 1) % DECLICK_DELAY;
+		} else {
+			s->declick_ring[(s->declick_head + s->declick_count) % DECLICK_DELAY] = x;
+			s->declick_count++;
+		}
+	}
+	return m;
+}
+// Lets the held tail out at the end of an utterance, through sonic if it is in use.
+static void declick_flush(bst_state* s) {
+	if (s->is_v2 || !s->declick_count) return;
+	short tail[DECLICK_DELAY];
+	DWORD n = 0;
+	while (s->declick_count) {
+		tail[n++] = s->declick_ring[s->declick_head];
+		s->declick_head = (s->declick_head + 1) % DECLICK_DELAY;
+		s->declick_count--;
+	}
+	if (s->async_stop_speaking) return;
+	if (s->sonic_stream && sonicGetSpeed(s->sonic_stream) != 1.0f && sonicWriteShortToStream(s->sonic_stream, tail, n)) return; // The caller drains sonic.
+	waveOutput(tail, n * sizeof(short));
+}
 MMRESULT WINAPI waveOutWriteHook(HWAVEOUT ptr, WAVEHDR* header, UINT size) {
 	if (!winmm_hooked_state || (bst_state*)ptr != winmm_hooked_state) return waveOutWriteProc(ptr, header, size);
 	if (winmm_hooked_state->is_v2) {
@@ -185,6 +262,11 @@ MMRESULT WINAPI waveOutWriteHook(HWAVEOUT ptr, WAVEHDR* header, UINT size) {
 	// output), but the no-command languages drive their whole rate setting through
 	// sonic in both directions. Excess slowdown output stays buffered in the stream and
 	// is drained by the flush loop in waveOutCloseHook.
+	if (!winmm_hooked_state->is_v2) {
+		// Before sonic: once time-stretched there are no exact zeros left to find.
+		data_len = declick(winmm_hooked_state, data, data_len / sizeof(short)) * sizeof(short);
+		if (!data_len) return MMSYSERR_NOERROR;
+	}
 	if (winmm_hooked_state->sonic_stream && sonicGetSpeed(winmm_hooked_state->sonic_stream) != 1.0f && sonicWriteShortToStream(winmm_hooked_state->sonic_stream, data, data_len / sizeof(short)))
 		data_len = sonicReadShortFromStream(winmm_hooked_state->sonic_stream, data, data_len / sizeof(short)) * sizeof(short);
 	waveOutput(data, data_len);
@@ -200,6 +282,8 @@ MMRESULT WINAPI waveOutResetHook(HWAVEOUT ptr) {
 }
 MMRESULT WINAPI waveOutCloseHook(HWAVEOUT ptr) {
 	if (!winmm_hooked_state || (bst_state*)ptr != winmm_hooked_state) return waveOutCloseProc(ptr);
+	// The samples the edge smoothing was still holding go out first.
+	declick_flush(winmm_hooked_state);
 	// We need to flush sonic's buffer and feed any remaining output to either the callback or our memory output.
 	if (winmm_hooked_state->sonic_stream) sonicFlushStream(winmm_hooked_state->sonic_stream);
 	while (winmm_hooked_state->sonic_stream && sonicSamplesAvailable(winmm_hooked_state->sonic_stream)) {
@@ -262,6 +346,7 @@ inline bst_state* bst_init_from_hmodule(HMODULE hmod) {
 	s->sample_rate = 11025;
 	s->pending_rate_multiplier = 1.0f;
 	s->output_gain = 1.0f;
+	declick_reset(s);
 	if (!s->bstCreate || !s->TtsWav) {
 		// Not a classic engine; try the 2006 language dll interface before giving up.
 		if (bst_v2_setup(s)) return s;
@@ -328,8 +413,12 @@ inline void bst_speak_internal(bst_state* s, const char* text, int voice, int ra
 	}
 	winmm_hook();
 	winmm_hooked_state = s;
+	declick_reset(s);
 	if (s->is_v2) bst_v2_speak(s, text);
 	else s->TtsWav(s->tts, s, text);
+	// Normally empty by now (the engine closes its device when it is done, which lets
+	// the held tail out); this is only so that nothing can be left behind.
+	declick_flush(s);
 	winmm_hooked_state = nullptr;
 	if (text_allocated) free((void*)text);
 }
