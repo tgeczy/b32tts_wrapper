@@ -755,6 +755,10 @@ class SynthDriver(SynthDriver):
 		# is changing the language; see _set_bstlanguage.
 		self._loadingSettings = False
 		self._dialogChange = False
+		# Set while NVDA reloads the saved settings over the current ones (Cancel in
+		# the voice settings), as opposed to loading only what a configuration profile
+		# switch changed; see _set_bstlanguage.
+		self._discardingSettings = False
 		self._languageProfiles = {}
 		try:
 			with open(_profilePath(), "r", encoding="utf-8") as f:
@@ -1017,10 +1021,12 @@ class SynthDriver(SynthDriver):
 	def loadSettings(self, onlyChanged = False):
 		# We can probably remove this in a bit, we override this to make sure people's excitation setting doesn't break across addon versions.
 		self._loadingSettings = True
+		self._discardingSettings = not onlyChanged
 		try:
 			super().loadSettings(onlyChanged)
 		finally:
 			self._loadingSettings = False
+			self._discardingSettings = False
 		self._refreshSettingsRing()
 		if self.excitation == "0": self.excitation = "3"
 		self._suppressProfileSnapshot = False
@@ -1172,7 +1178,15 @@ class SynthDriver(SynthDriver):
 		if vl not in self._availableBstLanguages or vl == self._bstLanguage:
 			return
 		self._interruptSpeech()
-		if not self._suppressProfileSnapshot:
+		# The language being left has its current values remembered as its profile,
+		# except when it is Cancel in the voice settings that moves us: NVDA then
+		# reloads the saved settings over the current ones, so the values being left
+		# are the very ones being thrown away. A language tried out in the dialog,
+		# with a slider moved and then cancelled, used to come back with the cancelled
+		# value. A configuration profile switch also arrives through NVDA's settings
+		# loading, but what was set on the language being left there is real, and is
+		# kept.
+		if not self._suppressProfileSnapshot and not self._discardingSettings:
 			self._snapshotProfile()
 		self._bstLanguage = vl
 		self._applyProfile(vl)
