@@ -35,7 +35,7 @@ The NVDA addon exposes all of this as a Language combo box in the synthesizer se
 
 Rommix's BeSTspeech repository also holds an earlier set of the language dlls, in its v2/2005 DLLs folder (TTS_ENG.DLL and friends, built between June 2005 and March 2006). They export the same three functions as the 2006 builds, but their Say_TTS takes narrow text in the language's Windows codepage where the 2006 builds take wide text; handed a wide string they speak its first letter and stop. The wrapper tells the two generations apart from the dll's own code (every 2006 Say_TTS refers to WideCharToMultiByte within its first few instructions, no 2005 one does) and converts each chunk to the codepage the 2006 build of that language uses internally: 1252 for the western European languages, 1250 Polish, 1251 Russian, 1253 Greek, 1255 Hebrew and 932 Japanese. Callers pass utf-8 either way, and chunking, limits and commands work the same.
 
-These dlls are not included here. To use them, copy them next to the other dlls under the names below. The name is how the wrapper finds each one's language (the three letters after dll_) and how the NVDA addon lists it:
+They are included in the bin folder beside the 2006 builds, renamed as below after their build dates and otherwise unchanged. The name is how the wrapper finds each one's language (the three letters after dll_) and how the NVDA addon lists it:
 
 * TTS_ENG.DLL as dll_eng_200506.dll
 * TTS_FRE.DLL as dll_fre_200603.dll
@@ -130,7 +130,7 @@ Applies a linear software gain to all audio the engine produces from then on (1 
 
 ## About the bundled engine dlls
 
-The code of this project is released into the public domain, and anyone may redistribute it. That does not extend to the speech engine it wraps, which is not ours. b32_tts.dll and the dll_*.dll language builds in the bin folder are original, unmodified BeSTspeech binaries by Berkeley Speech Technologies. They were preserved and published by third parties (the language builds come from Rommix's BeSTspeech repository) and are vendored here only so that the wrapper and the NVDA addon work out of the box. We claim no rights to them, and nothing here is sold.
+The code of this project is released into the public domain, and anyone may redistribute it. That does not extend to the speech engine it wraps, which is not ours. b32_tts.dll and the dll_*.dll language builds in the bin folder are original, unmodified BeSTspeech binaries by Berkeley Speech Technologies (the 2005 builds are renamed, as listed above, and otherwise untouched). They were preserved and published by third parties (the language builds of both generations come from Rommix's BeSTspeech repository) and are vendored here only so that the wrapper and the NVDA addon work out of the box. We claim no rights to them, and nothing here is sold.
 
 If you hold rights to these files and want them removed, open an issue on this repository or use GitHub's copyright removal form, and they will be taken out.
 
