@@ -919,17 +919,30 @@ class SynthDriver(SynthDriver):
 		# The slider still goes all the way down, the balance between voiced and
 		# unvoiced sound stays as set, and only when gain is already at its top is
 		# the unvoiced gain itself held up.
+		#
+		# How loud a v2 engine should be, in decibels over its own output at gain 0:
+		# at the top of the slider +12, falling by the worth of one gain step for each
+		# step below. The +12 is what puts it level with the classic engine at its
+		# default: at the same gain command the v2 builds put out a quarter of the
+		# classic engine's amplitude (12.0 dB less, measured at three gains on the same
+		# text), which is why their default volume is 100 against 85, twelve steps
+		# apart. But twelve of the engine's own steps are worth 9.1 dB, not 12, and its
+		# gain command does nothing above +12, so v2 at 100 used to sit 3 dB under
+		# classic at 85 with no way up. The software gain makes up that difference.
+		# The "none" languages already got a full 12 dB at the top, so they were 3 dB
+		# louder than the others there and their slider fell faster (1 dB a step);
+		# every v2 language now follows this one curve.
 		mode = languages[langId][4]
 		volume = self._volumeParam(langId)
 		unvoiced = self._unvoicedVolume
-		if mode == "none":
-			return volume, unvoiced, 10.0 ** (volume / 20.0)
-		if mode != "tilde":
+		if mode == "classic":
 			return volume, unvoiced, 1.0
+		level = maxVolume - (maxVolume - volume) * _gainStepDb
+		if mode == "none":
+			return volume, unvoiced, 10.0 ** (level / 20.0)
 		gain = min(maxVolume, max(volume, _v2GainFloor - unvoiced))
 		unvoiced = max(unvoiced, _v2GainFloor - gain)
-		factor = 10.0 ** ((volume - gain) * _gainStepDb / 20.0) if gain > volume else 1.0
-		return gain, unvoiced, factor
+		return gain, unvoiced, 10.0 ** ((level - gain * _gainStepDb) / 20.0)
 
 	def _volumeGainFactor(self, langId):
 		# The software gain for a language at the current settings; see _engineGains.
