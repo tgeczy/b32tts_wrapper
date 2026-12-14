@@ -12,3 +12,7 @@ output
 !bin/b32_tts.dll
 !bin/dll_*.dll
 !bin/MinHook.lib
+
+# test working files
+tests/_work/
+__pycache__/
