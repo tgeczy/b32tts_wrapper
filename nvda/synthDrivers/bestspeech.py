@@ -466,6 +466,27 @@ def _orderDriverControls(panel, driver):
 		for index in range(1, len(ours)):
 			ours[index].MoveAfterInTabOrder(ours[index - 1])
 
+def _createMissingControls(panel, driver):
+	# Build every one of the synth's controls when the panel opens, hidden where the
+	# current language has no use for it, so that a language change or the Latin
+	# checkbox only shows and hides controls that already exist: none is ever
+	# created late, after the panel's own options. NVDA hides a control whose
+	# setting is unsupported and shows it again when it comes back.
+	storage = panel._getSettingsStorage()
+	# Asked of the driver: NVDA's panel has no isSupported of its own.
+	supported = {s.id for s in driver.supportedSettings}
+	for setting in driver._allSupportedSettings:
+		if setting.id in panel.sizerDict:
+			continue
+		try:
+			panel._createNewControl(setting, storage)
+		except Exception:
+			log.debug(f"bestspeech: could not build the {setting.id} control", exc_info=True)
+			continue
+		entry = panel.sizerDict.get(setting.id)
+		if entry is not None and setting.id not in supported:
+			panel.settingsSizer.Hide(entry)
+
 def _patchVoicePanelOrder():
 	try:
 		import gui.settingsDialogs as sd
@@ -478,7 +499,13 @@ def _patchVoicePanelOrder():
 			try:
 				driver = self.getSettings()
 				if getattr(driver, "name", None) == "bestspeech":
-					_orderDriverControls(self, driver)
+					# Each step on its own, so that one failing doesn't leave the
+					# panel half done.
+					for step in (_createMissingControls, _orderDriverControls):
+						try:
+							step(self, driver)
+						except Exception:
+							log.debug(f"bestspeech: voice panel {step.__name__} failed", exc_info=True)
 					self.settingsSizer.Layout()
 			except Exception:
 				log.debug("bestspeech: could not order the voice panel controls", exc_info=True)
@@ -826,10 +853,10 @@ class SynthDriver(SynthDriver):
 		# Only offered on the languages whose engine has no Latin letters (see
 		# _get_supportedSettings and _latinEngineFor). The id is kept from when this
 		# was always English, so saved choices carry over.
-		BooleanDriverSetting("latinvoice", "Read Latin te&xt with another language's voice", availableInSettingsRing=True, defaultVal=True),
+		BooleanDriverSetting("latinvoice", "Read Latin text &with another language's voice", availableInSettingsRing=True, defaultVal=True),
 		# Which language that is; offered only while the checkbox above is ticked.
 		# "auto" picks an English build, as before this setting existed.
-		DriverSetting("latinlanguage", "Lan&guage for Latin text", availableInSettingsRing=True, defaultVal="auto"),
+		DriverSetting("latinlanguage", "Language &for Latin text", availableInSettingsRing=True, defaultVal="auto"),
 	)
 	# Settings that do nothing for a given command mode are hidden from the dialog and
 	# the settings ring. For "none" languages, rate still works (via sonic), volume
