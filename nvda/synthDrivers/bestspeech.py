@@ -407,6 +407,86 @@ def _patchVoicePanelLatinToggle():
 	except Exception:
 		log.debug("bestspeech: failed to patch the Latin text checkbox", exc_info=True)
 
+def _sizerItemWindows(item):
+	# Every window inside a settings sizer entry (a label and its control, or a lone
+	# checkbox), in layout order.
+	import wx
+	if isinstance(item, wx.Window):
+		return [item]
+	windows = []
+	for child in item.GetChildren():
+		if child.IsWindow():
+			windows.append(child.GetWindow())
+		elif child.IsSizer():
+			windows.extend(_sizerItemWindows(child.GetSizer()))
+	return windows
+
+def _orderDriverControls(panel, driver):
+	# NVDA builds a control the first time its setting is supported and puts it after
+	# every control built before it: on screen at the end of the synth's settings, and
+	# in the tab order (which Windows takes from creation order) after all of the
+	# panel's own options. A setting that comes back on a language switch, or the
+	# Latin language box when its checkbox is ticked, would be reached last. Put the
+	# synth's controls back in the order of the settings ring, on screen and for tab.
+	import wx
+	sizerDict = panel.sizerDict
+	settingsSizer = panel.settingsSizer
+	order = [s.id for s in driver._allSupportedSettings]
+	ids = sorted(sizerDict, key=lambda i: order.index(i) if i in order else len(order))
+	count = len(ids)
+	children = list(settingsSizer.GetChildren())
+	if len(children) < count:
+		return
+	def itemOf(child):
+		return child.GetWindow() if child.IsWindow() else child.GetSizer()
+	if [itemOf(c) for c in children[:count]] != [sizerDict[i] for i in ids]:
+		for index, settingId in enumerate(ids):
+			entry = sizerDict[settingId]
+			settingsSizer.Detach(entry)
+			settingsSizer.Insert(index, entry, border=10, flag=wx.BOTTOM)
+		children = list(settingsSizer.GetChildren())
+	ours = [w for i in ids for w in _sizerItemWindows(sizerDict[i])]
+	if not ours:
+		return
+	parent = ours[0].GetParent()
+	ours = [w for w in ours if w.GetParent() is parent]
+	following = None
+	for child in children[count:]:
+		windows = _sizerItemWindows(itemOf(child)) if (child.IsWindow() or child.IsSizer()) else []
+		windows = [w for w in windows if w.GetParent() is parent]
+		if windows:
+			following = windows[0]
+			break
+	if following is not None:
+		# Chain backwards from the panel's first own option.
+		ours[-1].MoveBeforeInTabOrder(following)
+		for index in range(len(ours) - 2, -1, -1):
+			ours[index].MoveBeforeInTabOrder(ours[index + 1])
+	else:
+		for index in range(1, len(ours)):
+			ours[index].MoveAfterInTabOrder(ours[index - 1])
+
+def _patchVoicePanelOrder():
+	try:
+		import gui.settingsDialogs as sd
+		mixin = getattr(sd, "AutoSettingsMixin", None)
+		if mixin is None or getattr(mixin, "_bestspeechOrderPatched", False):
+			return
+		origUpdate = mixin.updateDriverSettings
+		def patchedUpdate(self, *args, **kwargs):
+			result = origUpdate(self, *args, **kwargs)
+			try:
+				driver = self.getSettings()
+				if getattr(driver, "name", None) == "bestspeech":
+					_orderDriverControls(self, driver)
+					self.settingsSizer.Layout()
+			except Exception:
+				log.debug("bestspeech: could not order the voice panel controls", exc_info=True)
+			return result
+		mixin.updateDriverSettings = patchedUpdate
+		mixin._bestspeechOrderPatched = True
+	except Exception:
+		log.debug("bestspeech: failed to patch the voice panel order", exc_info=True)
 
 # The BGThread from espeak
 class BgThread(threading.Thread):
@@ -740,13 +820,13 @@ class SynthDriver(SynthDriver):
 		NumericDriverSetting("unvoicedVolume", "&Unvoiced Volume", defaultVal=0, availableInSettingsRing=True),
 		DriverSetting("headsize", "&Headsize", defaultVal="1", availableInSettingsRing=True),
 		DriverSetting("excitation", "&Excitation", defaultVal="3", availableInSettingsRing=True),
-		BooleanDriverSetting("numberProcessing", "&Number Processing", defaultVal=False),
-		BooleanDriverSetting("abbreviations", "&Abbreviations", defaultVal=True),
-		BooleanDriverSetting("phrasePrediction", "&Phrase Prediction", defaultVal=True),
+		BooleanDriverSetting("numberProcessing", "&Number Processing", availableInSettingsRing=True, defaultVal=False),
+		BooleanDriverSetting("abbreviations", "&Abbreviations", availableInSettingsRing=True, defaultVal=True),
+		BooleanDriverSetting("phrasePrediction", "&Phrase Prediction", availableInSettingsRing=True, defaultVal=True),
 		# Only offered on the languages whose engine has no Latin letters (see
 		# _get_supportedSettings and _latinEngineFor). The id is kept from when this
 		# was always English, so saved choices carry over.
-		BooleanDriverSetting("latinvoice", "Read Latin te&xt with another language's voice", defaultVal=True),
+		BooleanDriverSetting("latinvoice", "Read Latin te&xt with another language's voice", availableInSettingsRing=True, defaultVal=True),
 		# Which language that is; offered only while the checkbox above is ticked.
 		# "auto" picks an English build, as before this setting existed.
 		DriverSetting("latinlanguage", "Lan&guage for Latin text", availableInSettingsRing=True, defaultVal="auto"),
@@ -795,6 +875,7 @@ class SynthDriver(SynthDriver):
 		super().__init__()
 		_patchVoicePanelLanguageRefresh()
 		_patchVoicePanelLatinToggle()
+		_patchVoicePanelOrder()
 		self._basePath = os.path.dirname(__file__)
 		self.dll = None
 		self._wrapperLoadAttempted = False
