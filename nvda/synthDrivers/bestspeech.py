@@ -2,7 +2,7 @@ import json
 import os
 import struct
 import subprocess
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from synthDriverHandler import SynthDriver, synthIndexReached, synthDoneSpeaking, VoiceInfo
 from speech.commands import IndexCommand, PitchCommand, CharacterModeCommand, LangChangeCommand
 try:
@@ -216,6 +216,10 @@ _rusBracketRe = re.compile(r"\s*[(){}]+\s*")
 _doubleCommaRe = re.compile(r",(?:\s*,)+")
 _commaBeforeStopRe = re.compile(r",\s*(?=[.!?;:]|$)")
 
+# The engine parameters one run is spoken with (engine values, not percentages);
+# see SynthDriver._runParams. own: the volume is the run's language's own setting.
+_RunParams = namedtuple("_RunParams", "rate rateBoost pitch inflection volume unvoiced headsize excitation own")
+
 def _rusSafeBrackets(text):
 	if not any(c in text for c in "(){}"):
 		return text
@@ -402,6 +406,7 @@ def _patchVoicePanelLatinToggle():
 		mixin._bestspeechLatinTogglePatched = True
 	except Exception:
 		log.debug("bestspeech: failed to patch the Latin text checkbox", exc_info=True)
+
 
 # The BGThread from espeak
 class BgThread(threading.Thread):
@@ -1003,18 +1008,63 @@ class SynthDriver(SynthDriver):
 			self._players[rate] = player
 		return player
 
-	def _volumeParam(self, langId):
+	def _runParams(self, langId):
+		# The engine parameters a run on langId is spoken with. Normally those are the
+		# selected language's, the ones the sliders show. The language chosen to read
+		# the Latin text of Russian or Greek is the exception: it is a voice of its own
+		# that the user has set up while it was selected (voice, rate, unvoiced volume
+		# and all), so its stretches are spoken with the settings remembered for it in
+		# its profile. A setting its profile lacks (never selected, or an odd hand
+		# edit) comes from the selected language as before.
+		p = _RunParams(self._rate, self._rateBoost, self._pitch, self._inflection, self._volume, self._unvoicedVolume, self._headsize, self._excitation, False)
+		if langId == self._bstLanguage or langId != self._latinEngineFor(self._bstLanguage):
+			return p
+		profile = self._languageProfiles.get(langId)
+		if not isinstance(profile, dict):
+			return p
+		def param(key, lo, hi, current):
+			try:
+				return self._percentToParam(max(0, min(100, int(profile[key]))), lo, hi)
+			except (KeyError, TypeError, ValueError):
+				return current
+		def choice(key, top, current):
+			try:
+				n = int(profile[key])
+			except (KeyError, TypeError, ValueError):
+				return current
+			# Excitation 0 is a value older versions stored by mistake; see loadSettings.
+			if key == "excitation" and n == 0:
+				n = 3
+			return str(n) if 0 <= n <= top else current
+		boost = profile.get("rateBoost", p.rateBoost)
+		return _RunParams(
+			rate=param("rate", minRate, maxRate, p.rate),
+			rateBoost=boost if isinstance(boost, bool) else p.rateBoost,
+			pitch=param("pitch", minPitch, maxPitch, p.pitch),
+			inflection=param("inflection", minInflection, maxInflection, p.inflection),
+			volume=param("volume", minVolume, maxVolume, p.volume),
+			unvoiced=param("unvoicedVolume", minVolume, maxVolume, p.unvoiced),
+			headsize=choice("headsize", 6, p.headsize),
+			excitation=choice("excitation", 7, p.excitation),
+			# Its volume is its own, set for its own engine, so no loudness offset.
+			own="volume" in profile,
+		)
+
+	def _volumeParam(self, langId, params=None):
 		# The v2 dlls are far quieter than the classic engine (Russian peaks below 20
 		# percent of full scale), which is why their default volume is 100 against the
 		# classic engine's 85: twelve db apart in this driver's parameter space. When
 		# automatic language switching drops a stretch of text on the other engine
 		# family, apply that offset so the sentence doesn't change loudness half way.
-		volume = self._volume
-		if (langId == "classic") != (self._bstLanguage == "classic"):
+		# Not to a run with a volume of its own (see _runParams), which was set by ear
+		# for that very engine.
+		params = params or self._runParams(langId)
+		volume = params.volume
+		if not params.own and (langId == "classic") != (self._bstLanguage == "classic"):
 			volume += -12 if langId == "classic" else 12
 		return max(minVolume, min(maxVolume, volume))
 
-	def _engineGains(self, langId):
+	def _engineGains(self, langId, params=None):
 		# How the volume and unvoiced volume settings reach one engine: the value for
 		# its ~g gain command, the value for its ~u unvoiced gain command, and the
 		# linear software gain the wrapper applies to its output on top (in C, soft
@@ -1054,8 +1104,9 @@ class SynthDriver(SynthDriver):
 		# louder than the others there and their slider fell faster (1 dB a step);
 		# every v2 language now follows this one curve.
 		mode = languages[langId][4]
-		volume = self._volumeParam(langId)
-		unvoiced = self._unvoicedVolume
+		params = params or self._runParams(langId)
+		volume = self._volumeParam(langId, params)
+		unvoiced = params.unvoiced
 		if mode == "classic":
 			return volume, unvoiced, 1.0
 		level = maxVolume - (maxVolume - volume) * _gainStepDb
@@ -1434,13 +1485,13 @@ class SynthDriver(SynthDriver):
 			return grouped if sep == "," else grouped.replace(",", sep)
 		return re.sub(r"\b\d{5,}\b", replace_num, text)
 
-	def _pitchValue(self, multiplier=1.0):
+	def _pitchValue(self, multiplier=1.0, pitch=None):
 		# The deeper character of the v2 voices was a misdeclared sample rate, which the
 		# wrapper corrects by playing them at 10800hz; at that rate their pitch matches
 		# the classic engine, so pitch values pass through unscaled here.
-		return int(self._pitch * multiplier)
+		return int((self._pitch if pitch is None else pitch) * multiplier)
 
-	def _commandPitchValue(self, item):
+	def _commandPitchValue(self, item, pitch=None):
 		# The pitch a PitchCommand (NVDA's raised pitch for capitals) asks for, as an
 		# engine value. NVDA works the multiplier out by dividing by the configured
 		# pitch, so at pitch 0 percent reading it raises ZeroDivisionError (and the
@@ -1449,11 +1500,13 @@ class SynthDriver(SynthDriver):
 		# is used instead then. The result is held inside the range the pitch setting
 		# itself covers: the multiplier applies to the raw engine value, and on the
 		# low voices it asked for pitches several times past the top of that range
-		# (dracula at its default: ~f1457 against a maximum of 413).
+		# (dracula at its default: ~f1457 against a maximum of 413). pitch is the base
+		# pitch of the run it lands in (see _runParams), which the rise is relative to.
+		base = self._pitch if pitch is None else pitch
 		try:
-			value = self._pitchValue(item.multiplier)
+			value = self._pitchValue(item.multiplier, base)
 		except Exception:
-			percent = max(0, min(100, self.pitch + getattr(item, "offset", 0)))
+			percent = max(0, min(100, self._paramToPercent(base, minPitch, maxPitch) + getattr(item, "offset", 0)))
 			value = self._percentToParam(percent, minPitch, maxPitch)
 		return max(minPitch, min(maxPitch, value))
 
@@ -1487,7 +1540,20 @@ class SynthDriver(SynthDriver):
 		runLang = langId             # the engine the run being collected goes to
 		latinLang = self._latinEngineFor(langId)
 		items = []
+		# A pitch change (NVDA's raised pitch for a capital) comes just before the text it
+		# is for. Where Latin stretches are split off, that text may go to another engine
+		# than the run being collected, and the change used to stay behind on the old
+		# run: a capital Latin letter in Russian text was read at the plain pitch. It is
+		# held here and goes with the next text, wherever that goes; anything else that
+		# comes first puts it back where it was.
+		heldPitch = []
 		for item in speechSequence:
+			if latinLang is not None and isinstance(item, PitchCommand):
+				heldPitch.append(item)
+				continue
+			if heldPitch and not (latinLang is not None and isinstance(item, str)):
+				items.extend(heldPitch)
+				heldPitch = []
 			if isinstance(item, LangChangeCommand):
 				langId = self._languageForNvdaLang(item.lang)
 				latinLang = self._latinEngineFor(langId)
@@ -1509,6 +1575,10 @@ class SynthDriver(SynthDriver):
 							items = []
 						runLang = target
 						joined = False
+					if heldPitch:
+						items.extend(heldPitch)
+						heldPitch = []
+						joined = False
 					# Pieces of this one string that stay on one engine are put back
 					# together as they were written.
 					if joined:
@@ -1529,6 +1599,7 @@ class SynthDriver(SynthDriver):
 				runs.append((None, item.time))
 				continue
 			items.append(item)
+		items.extend(heldPitch)
 		if items or not runs:
 			runs.append((runLang, items))
 		batch = []
@@ -1550,6 +1621,8 @@ class SynthDriver(SynthDriver):
 		# never puts text in) comes back with text None, so it can't cost an engine load.
 		cmdMode = languages[langId][4]
 		useCommands = cmdMode != "none"
+		# The settings this run is spoken with; see _runParams.
+		params = self._runParams(langId)
 		lst = ["~n10,0]" if self._abbreviations else "~n10,1]", "~~1,0]" if self._phrasePrediction else "~~1,1]"] if useCommands else []
 		if charMode and useCommands: lst.append("~n1,1]")
 		idx = []
@@ -1579,7 +1652,7 @@ class SynthDriver(SynthDriver):
 					if useCommands: lst.append("~n1,0]")
 					char_mode_on = False
 				if pitch_modified:
-					if useCommands: lst.append(f"~f{self._pitchValue()}]")
+					if useCommands: lst.append(f"~f{self._pitchValue(pitch=params.pitch)}]")
 					pitch_modified = False
 			elif isinstance(item, IndexCommand):
 				idx.append(item.index)
@@ -1587,7 +1660,7 @@ class SynthDriver(SynthDriver):
 				char_mode_on = bool(item.state)
 				if useCommands: lst.append("~n1,1]" if char_mode_on else "~n1,0]")
 			elif isinstance(item,PitchCommand):
-				if useCommands: lst.append(f"~f{self._commandPitchValue(item)}]")
+				if useCommands: lst.append(f"~f{self._commandPitchValue(item, params.pitch)}]")
 		text = " ".join(lst)
 		# Collapse whitespace runs: layout padding counts toward the v2 dlls' 128 byte
 		# phrase buffer, needlessly forcing mid-sentence chunk cuts (and their pauses).
@@ -1619,13 +1692,13 @@ class SynthDriver(SynthDriver):
 		# The gain commands and the software gain that completes them are worked out
 		# together, here, and travel with the run: the two only add up to the volume
 		# setting as a pair, and the run is spoken later, on another thread.
-		volume, unvoiced, outputGain = self._engineGains(langId)
+		volume, unvoiced, outputGain = self._engineGains(langId, params)
 		if cmdMode == "classic":
-			text = f"~r{self._rate}]~e{self._excitation}]~v{self.headsize}]~f{self._pitch}]~g{volume}]~u{unvoiced}]~h{self._inflection}]{text} ~|"
+			text = f"~r{params.rate}]~e{params.excitation}]~v{params.headsize}]~f{params.pitch}]~g{volume}]~u{unvoiced}]~h{params.inflection}]{text} ~|"
 		elif cmdMode == "tilde":
 			# These dlls ignore ~v (headsize) and ~h (inflection); don't send them at all,
 			# so values lingering in nvda.ini from classic sessions can never leak in here.
-			text = f"~r{self._rate}]~e{self._excitation}]~f{self._pitchValue()}]~g{volume}]~u{unvoiced}]{text} ~|"
+			text = f"~r{params.rate}]~e{params.excitation}]~f{self._pitchValue(pitch=params.pitch)}]~g{volume}]~u{unvoiced}]{text} ~|"
 		# "none" mode: plain text only. Rate is applied via sonic in the speak path and
 		# volume via the player; anything else would be read aloud or vocalized as junk.
 		return (text if spoken else None), idx, char_mode_on, outputGain
@@ -1643,9 +1716,10 @@ class SynthDriver(SynthDriver):
 		# rate setting is realized through sonic, following the engine's own curve. A
 		# multiplier of ~1 is returned as exactly 1.0 so sonic stays fully bypassed at
 		# the neutral rate (bare, unprocessed engine output).
-		mult = 4.0 if self._rateBoost else 1.0
+		params = self._runParams(langId)
+		mult = 4.0 if params.rateBoost else 1.0
 		if languages[langId][4] == "none":
-			r = self._rate
+			r = params.rate
 			pts = self._rateCurve
 			if r >= pts[0][0]:
 				speed = pts[0][1]
