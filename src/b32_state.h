@@ -49,6 +49,7 @@ struct bst_state {
 	int v2_chunk_limit;  // Longest text passed to one Say_TTS call.
 	int v2_phrase_limit; // Longest run without an honored phrase break (overflow is dropped or truncated silently).
 	int v2_token_limit;  // Longest run without any whitespace (Russian truncates these far earlier than its phrase limit).
+	bool v2_comma_resets; // A comma ends a phrase for the phrase limit (not on the Greek builds).
 	int sample_rate; // The true output rate: what waveOutOpen declares for classic (11025), overridden to 10800 for v2 dlls (most misdeclare 10000; Russian's honest 10800 declaration and formant alignment against classic both identify the family's true rate).
 	float pending_rate_multiplier;
 	float output_gain; // Linear gain applied to delivered pcm, soft limited (bst_set_output_gain); 1 leaves audio untouched.

@@ -56,6 +56,7 @@ static void bst_v2_limits(bst_state* s) {
 	s->v2_chunk_limit = 240;
 	s->v2_phrase_limit = 112;
 	s->v2_token_limit = 112;
+	s->v2_comma_resets = true;
 	s->v2_codepage = 1252;
 	wchar_t path[MAX_PATH];
 	if (!GetModuleFileNameW(s->dll, path, MAX_PATH)) return;
@@ -71,6 +72,7 @@ static void bst_v2_limits(bst_state* s) {
 	else if (!wcsncmp(lang, L"rus", 3)) { s->v2_chunk_limit = 224; s->v2_token_limit = 40; }
 	else if (!wcsncmp(lang, L"heb", 3)) { s->v2_chunk_limit = 88; s->v2_phrase_limit = 34; s->v2_token_limit = 34; }
 	else if (!wcsncmp(lang, L"jpn", 3)) s->v2_chunk_limit = 40;
+	if (!wcsncmp(lang, L"gre", 3)) s->v2_comma_resets = false;
 	if (!wcsncmp(lang, L"pol", 3)) s->v2_codepage = 1250;
 	else if (!wcsncmp(lang, L"rus", 3)) s->v2_codepage = 1251;
 	else if (!wcsncmp(lang, L"gre", 3)) s->v2_codepage = 1253;
@@ -213,12 +215,27 @@ static bool bst_v2_is_space(wchar_t c) {
 }
 
 // A phrase break the engine actually honors: sentence punctuation or comma, but only
-// when followed by whitespace or end of text.
+// when followed by whitespace or end of text. Every one of these is a good place to cut
+// a chunk (the engine flushes its phrase buffer at the end of each call), but not every
+// one empties the phrase buffer inside a call; see bst_v2_resets_phrase.
 static bool bst_v2_phrase_break_at(const wchar_t* text, int len, int i) {
 	wchar_t c = text[i];
 	bool punct = bst_v2_is_break(c) || c == L',' || c == 0x3001 || c == 0xFF0C;
 	if (!punct) return false;
 	return i + 1 >= len || bst_v2_is_space(text[i + 1]);
+}
+
+// Whether a phrase break inside one call also empties the engine's phrase buffer, so
+// the phrase limit starts counting again after it. Measured with "word word<p> "
+// ladders against every dll: a line break does not, on any build but Russian, so a
+// few short lines joined by line breaks (an NVDA notification, a list) went silent as
+// a whole once together they passed the phrase limit (130 to 207 chars, by build). On
+// the Greek builds a comma does not either (silent from 154). Sentence punctuation
+// does on all of them.
+static bool bst_v2_resets_phrase(const bst_state* s, wchar_t c) {
+	if (c == L'\n') return false;
+	if (c == L',' || c == 0x3001 || c == 0xFF0C) return s->v2_comma_resets;
+	return true;
 }
 
 static bool bst_v2_is_digit(wchar_t c) {
@@ -391,7 +408,7 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 					if (at != i || digit_start < 0 || digit_start >= i) return at;
 					return digit_start > 0? digit_start : -1;
 				};
-				if (bst_v2_phrase_break_at(content + pos, remain, i)) {
+				if (bst_v2_phrase_break_at(content + pos, remain, i) && bst_v2_resets_phrase(s, c)) {
 					run = 0;
 					token = 0;
 					run_space = -1;
