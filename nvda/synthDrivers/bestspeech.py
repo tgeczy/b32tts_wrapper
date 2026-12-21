@@ -214,6 +214,12 @@ _v2PunctTable = str.maketrans({
 # correctly and are left alone. Applied to text items only, never to the driver's own
 # "~...]" commands. Measured with every Russian build: no truncation, and the call
 # after is byte identical to one with no bracket before it.
+#
+# A backtick is worse: after any other text, the 2006 build and the 2005-09 one crash
+# reading it (an access violation inside Say_TTS: "слово `" is enough), which killed
+# the helper under 64-bit NVDA and faulted inside NVDA itself under 32-bit; with less
+# before it the utterance came out silent. It is not a sound in Russian text, so it
+# goes. (Every other build and the classic engine read it without trouble.)
 _rusBracketRe = re.compile(r"\s*[(){}]+\s*")
 _doubleCommaRe = re.compile(r",(?:\s*,)+")
 _commaBeforeStopRe = re.compile(r",\s*(?=[.!?;:]|$)")
@@ -230,9 +236,12 @@ _RunParams = namedtuple("_RunParams", "rate rateBoost pitch inflection volume un
 # every engine) turns into a tilde: fullwidth and operator tildes, the spacing small
 # tilde on Polish, and a combining tilde left over once text is composed (an "n" and
 # U+0303 compose to "ñ" first and keep it). NVDA already says "tilde" at the
-# punctuation levels that read the symbol.
+# punctuation levels that read the symbol. A fullwidth backtick is folded to the plain one
+# the same conversion would make of it, so that the Russian handling (see
+# _rusSafeBrackets) sees it too.
 _plainTextTable = str.maketrans({
 	"~": " ", "\uff5e": " ", "\u223c": " ", "\u02dc": " ", "\u0303": "",
+	"\uff40": "`",
 })
 
 def _plainText(text):
@@ -241,6 +250,8 @@ def _plainText(text):
 	return text.translate(_plainTextTable)
 
 def _rusSafeBrackets(text):
+	if "`" in text:
+		text = text.replace("`", " ")
 	if not any(c in text for c in "(){}"):
 		return text
 	text = _rusBracketRe.sub(", ", text)
