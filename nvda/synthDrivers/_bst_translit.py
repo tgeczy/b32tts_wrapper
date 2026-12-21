@@ -22,7 +22,7 @@
 import re
 import unicodedata
 
-_LATIN = "A-Za-zÀ-ɏ"
+_LATIN = "A-Za-zÀ-ÖØ-öø-ɏ"  # without × and ÷
 _wordRe = re.compile("[%s]+(?:['’][%s]+)*" % (_LATIN, _LATIN))
 _VOWELS = set("aeiouy")
 

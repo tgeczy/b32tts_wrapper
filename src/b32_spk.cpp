@@ -49,6 +49,12 @@ int main(int argc, const char** argv) {
 	long bufsize;
 	char* buf = bst_speak(tts, &bufsize, text, voice_idx, rate);
 	bst_free(tts);
+	if (!buf) {
+		// Nothing to say (only commands, say). No file is written: an empty wav would
+		// look like a result that plays nothing.
+		printf("the text produced no audio, nothing was written\n");
+		return 1;
+	}
 	if (!outpath || !outpath[0]) PlaySoundA((LPCSTR)buf, nullptr, SND_MEMORY | SND_SYNC);
 	else {
 		FILE* f = fopen(outpath, "wb");

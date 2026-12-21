@@ -429,6 +429,15 @@ b32w_export char* bst_speak(bst_state* s, long* size, const char* text, int voic
 	s->async_callback = nullptr;
 	s->async_stop_speaking = false;
 	bst_speak_internal(s, text, voice, rate, rate_multiplier, gain);
+	// The buffer is only allocated when the engine opens its audio device, and text
+	// that leaves nothing to say (a v2 dll given only "~r0]", which the chunker strips
+	// down to no Say_TTS call) never opens one. Such a call
+	// returns null with a size of 0, header or not, rather than writing the header
+	// through a null pointer. An empty wav would look like a result that plays nothing.
+	if (!s->audio) {
+		if (size) *size = 0;
+		return nullptr;
+	}
 	if (pcm_header) {
 		wav_header* h = (wav_header*)s->audio; // We must correct filesize here.
 		h->wav_size = s->audio_size - 8;

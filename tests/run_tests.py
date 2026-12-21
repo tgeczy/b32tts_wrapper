@@ -28,7 +28,7 @@ CASES = [
 	("f14_cancel_race", "64 32"), ("f14_helper_cancel", "64"), ("f15_zerodiv", "64"), ("f16_pitch_clamp", "64"),
 	("f17_cancel_raises", "64 32"), ("f18_first_load", "64"), ("f19_own_cancel", "64 32"), ("f20_static", "64 32"),
 	("f21_volume_match", "64 32"), ("f23_cancel_leak", "64"), ("f24_ring", "64"),
-	("test_latin.py", "64 32"), ("test_classic_edges.py", "64 32"), ("test_languages.py", "64 32"),
+	("test_latin.py", "64 32"), ("test_classic_edges.py", "64 32"), ("test_languages.py", "64 32"), ("test_pauses.py", "64 32"),
 ]
 verbose = "-v" in sys.argv
 want = [a for a in sys.argv[1:] if not a.startswith("-")]

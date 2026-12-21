@@ -119,7 +119,9 @@ def _baseLanguage(langId):
 # "nvaccess.org", "https://example.com/a_b"), separated by spaces, with any closing
 # punctuation. Numbers standing alone are not part of it; the surrounding language
 # reads those.
-_latinWord = r"[A-Za-zÀ-ɏ][A-Za-zÀ-ɏ0-9]*(?:[._\-@/:'&+]+[A-Za-zÀ-ɏ0-9]+)*"
+# The letter range skips U+00D7 and U+00F7, the multiplication and division signs that
+# sit among the accented letters: "5×3" is arithmetic, not a Latin word "×3".
+_latinWord = r"[A-Za-zÀ-ÖØ-öø-ɏ][A-Za-zÀ-ÖØ-öø-ɏ0-9]*(?:[._\-@/:'&+]+[A-Za-zÀ-ÖØ-öø-ɏ0-9]+)*"
 _latinStretch = re.compile(r"(?:%s)(?:[ \t]+(?:%s))*[.,;:!?)]*" % (_latinWord, _latinWord))
 
 def _splitLatin(text):
@@ -702,6 +704,11 @@ class _Engine:
 		helper = self.helper
 		if helper is None:
 			return False
+		# A zero length is the CANCEL command: an empty SPEAK would be read as one, and
+		# its rate and gain then as the next command's length, leaving the helper
+		# waiting for bytes that never come and the speech thread waiting on it.
+		if not txt:
+			return False
 		try:
 			with self._lock:
 				helper.stdin.write(struct.pack('<Iff', len(txt), rateMultiplier, gain) + txt)
@@ -709,6 +716,11 @@ class _Engine:
 			return True
 		except (OSError, ValueError):
 			log.debug("BSTDBG speakBg stdin write failed")
+			# The helper is gone or going (a watchdog kill is not reflected by poll()
+			# straight away). Drop it, so the next utterance starts a fresh one rather
+			# than failing its write too and being lost without a sound.
+			if self.helper is helper:
+				self._discardHelper()
 			return False
 
 	def readExact(self, n):
@@ -1350,9 +1362,19 @@ class SynthDriver(SynthDriver):
 	def _get_inflection(self):
 		return self._paramToPercent(self._inflection, minInflection, maxInflection)
 
+	@staticmethod
+	def _choice(vl, low, high):
+		# Headsize and excitation are string choices ("1" to "6", "1" to "7"). Anything
+		# outside the offered list (a hand-edited config, an older value) falls back to
+		# "1", as a string: an int there didn't match any choice in the settings panel.
+		try:
+			n = int(vl)
+		except (TypeError, ValueError):
+			return "1"
+		return str(n) if low <= n <= high else "1"
+
 	def _set_headsize(self, vl):
-		n = int(vl)
-		self._headsize = vl if n > -1 and n < 7 else 1
+		self._headsize = self._choice(vl, 1, 6)
 
 	def _get_headsize(self):
 		return self._headsize
@@ -1361,8 +1383,8 @@ class SynthDriver(SynthDriver):
 		return { str(i): StringParameterInfo(str(i), str(i)) for i in range(1, 7)}
 
 	def _set_excitation(self, vl):
-		n = int(vl)
-		self._excitation = vl if n > -1 and n < 8 else 1
+		# Excitation 0 is a value older versions stored by mistake; see loadSettings.
+		self._excitation = "3" if str(vl) == "0" else self._choice(vl, 1, 7)
 
 	def _get_excitation(self):
 		return self._excitation
@@ -2014,6 +2036,10 @@ class SynthDriver(SynthDriver):
 		if (helper is None or helper.poll() is not None) and not engine.restartHelper():
 			return False
 		txt = _encodeFor(engine, text.translate(self.table))
+		if not txt:
+			# Nothing left to say (the run was only invisible format characters, which
+			# the text fitting drops). The helper can't be sent an empty SPEAK.
+			return False
 		rate_mult = self._rateMultiplier(engine.langId)
 		gain = outputGain
 		log.debug(f"BSTDBG speakBg start lang={engine.langId} len={len(txt)} mult={rate_mult}")
@@ -2022,10 +2048,13 @@ class SynthDriver(SynthDriver):
 		# Read audio chunks until end-of-utterance sentinel (chunk_len == 0).
 		fed = discarded = 0
 		fault = None
+		eof = False
+		helper = engine.helper
 		while True:
 			hdr = engine.readExact(4)
 			if hdr is None:
 				log.debug("BSTDBG speakBg helper eof mid-utterance")
+				eof = True
 				break
 			chunk_len = struct.unpack('<I', hdr)[0]
 			if chunk_len == 0:
@@ -2033,6 +2062,7 @@ class SynthDriver(SynthDriver):
 			chunk = engine.readExact(chunk_len)
 			if chunk is None:
 				log.debug("BSTDBG speakBg helper eof mid-chunk")
+				eof = True
 				break
 			if fault is None and not utt.cancelled():
 				# If the player fails, keep reading to the sentinel regardless: audio
@@ -2046,6 +2076,11 @@ class SynthDriver(SynthDriver):
 			else:
 				discarded += len(chunk)
 		log.debug(f"BSTDBG speakBg sentinel fed={fed} discarded={discarded} cancelled={utt.cancelled()}")
+		if eof and engine.helper is helper:
+			# The helper died or was ended by the watchdog part way. Its exit may not
+			# show in poll() yet, so don't leave the next utterance to find out from a
+			# failed write: drop it now and the next one starts a fresh helper.
+			engine._discardHelper()
 		if fault is not None:
 			raise fault
 		return fed > 0

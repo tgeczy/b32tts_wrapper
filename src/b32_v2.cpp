@@ -157,6 +157,9 @@ static float bst_v2_rate_speed(int r) {
 // (weighted several times its raw length, like its audio) is cut far earlier, and a
 // slow ~r shrinks the budget in proportion to how much longer it makes the audio.
 #define V2_AUDIO_BUDGET_BASE 260
+// What an honored phrase break adds to that weight: its pause (see the chunk scan).
+#define V2_SENTENCE_PAUSE_WEIGHT 12
+#define V2_COMMA_PAUSE_WEIGHT 5
 
 static int bst_v2_audio_budget(const wchar_t* prefix, int prefix_len) {
 	int r = 0;
@@ -413,7 +416,12 @@ void bst_v2_speak(bst_state* s, const char* utf8_text) {
 					token = 0;
 					run_space = -1;
 					last_break = i;
-					total++;
+					// A pause is audio too. Measured at ~r55] against "w w. w w. ..."
+					// ladders, a sentence end costs as much ring as 5-13 characters of
+					// speech (English 9, Russian 13) and a comma 2-5. Counted as one
+					// character each, a paragraph of short sentences filled the ~24s ring
+					// inside one chunk and lost its whole audio (English at 13 sentences).
+					total += bst_v2_is_break(c)? V2_SENTENCE_PAUSE_WEIGHT : V2_COMMA_PAUSE_WEIGHT;
 					if (total >= audio_budget) {
 						forced = i + 1;
 						break;

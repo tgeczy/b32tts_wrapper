@@ -106,4 +106,9 @@ c(h.conf["speech"]["bestspeech"].get("latinvoice") is True, "turned on again, th
 h.conf["speech"]["bestspeech"]["latinvoice"] = "False"
 drv.loadSettings()
 c(drv.latinvoice is False, "a stored 'False' read back as text still means off", drv.latinvoice)
+# The multiplication and division signs sit among the accented Latin letters (U+00D7,
+# U+00F7) but are arithmetic: "5×3" must stay with the Russian text, not go to English.
+for text in ("5×3 равно 15", "8÷2 = 4"):
+	c(B._splitLatin(text) == [(False, text)], "%r has no Latin in it" % text, B._splitLatin(text))
+c(B._splitLatin("купил café") == [(False, "купил "), (True, "café")], "accented Latin letters still count", B._splitLatin("купил café"))
 drv.terminate(); c.exit()
