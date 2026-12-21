@@ -222,6 +222,24 @@ _commaBeforeStopRe = re.compile(r",\s*(?=[.!?;:]|$)")
 # see SynthDriver._runParams. own: the volume is the run's language's own setting.
 _RunParams = namedtuple("_RunParams", "rate rateBoost pitch inflection volume unvoiced headsize excitation own")
 
+# Every engine takes "~...]" anywhere in its text as a command, so a page or document
+# containing "~r200]" or "~n1,1]" slowed or spelled the rest of the utterance, and a
+# lone "~" garbled the classic engine's reading. Text is never a command: its tildes
+# go, leaving the driver's own commands the only ones an engine sees. That includes
+# the characters Windows' best-fit conversion (applied to the text on its way into
+# every engine) turns into a tilde: fullwidth and operator tildes, the spacing small
+# tilde on Polish, and a combining tilde left over once text is composed (an "n" and
+# U+0303 compose to "ñ" first and keep it). NVDA already says "tilde" at the
+# punctuation levels that read the symbol.
+_plainTextTable = str.maketrans({
+	"~": " ", "\uff5e": " ", "\u223c": " ", "\u02dc": " ", "\u0303": "",
+})
+
+def _plainText(text):
+	if "\u0303" in text:
+		text = unicodedata.normalize("NFC", text)
+	return text.translate(_plainTextTable)
+
 def _rusSafeBrackets(text):
 	if not any(c in text for c in "(){}"):
 		return text
@@ -1766,6 +1784,7 @@ class SynthDriver(SynthDriver):
 		rusBrackets = _baseLanguage(langId) == "rus"
 		for item in items:
 			if isinstance(item, str):
+				item = _plainText(item)
 				# See _rusSafeBrackets: a ")" would cut this utterance short and put the
 				# next one on the engine's default settings.
 				if rusBrackets:
