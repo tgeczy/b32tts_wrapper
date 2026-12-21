@@ -62,22 +62,30 @@ _EL_UNITS = ["μηδέν", "ένα", "δύο", "τρία", "τέσσερα", "π
 _EL_TEENS = ["δέκα", "έντεκα", "δώδεκα", "δεκατρία", "δεκατέσσερα", "δεκαπέντε", "δεκαέξι", "δεκαεπτά", "δεκαοκτώ", "δεκαεννέα"]
 _EL_TENS = ["", "", "είκοσι", "τριάντα", "σαράντα", "πενήντα", "εξήντα", "εβδομήντα", "ογδόντα", "ενενήντα"]
 _EL_HUNDREDS = ["", "εκατόν", "διακόσια", "τριακόσια", "τετρακόσια", "πεντακόσια", "εξακόσια", "επτακόσια", "οκτακόσια", "εννιακόσια"]
+# "χιλιάδες" is feminine, so the count in front of it takes the feminine forms where
+# Greek has them: τρεις, τέσσερις, μία χιλιάδες, διακόσιες χιλιάδες (not "τρία
+# χιλιάδες"). "εκατομμύρια" is neuter and keeps the plain forms.
+_EL_UNITS_F = [{1: "μία", 3: "τρεις", 4: "τέσσερις"}.get(i, w) for i, w in enumerate(_EL_UNITS)]
+_EL_TEENS_F = [{3: "δεκατρείς", 4: "δεκατέσσερις"}.get(i, w) for i, w in enumerate(_EL_TEENS)]
+_EL_HUNDREDS_F = [h[:-1] + "ες" if h.endswith("α") else h for h in _EL_HUNDREDS]
 
-def _el_under_thousand(n):
+def _el_under_thousand(n, feminine=False):
+	units = _EL_UNITS_F if feminine else _EL_UNITS
+	teens = _EL_TEENS_F if feminine else _EL_TEENS
 	parts = []
 	if n >= 100:
 		if n == 100:
 			return ["εκατό"]
-		parts.append(_EL_HUNDREDS[n // 100])
+		parts.append((_EL_HUNDREDS_F if feminine else _EL_HUNDREDS)[n // 100])
 		n %= 100
 	if 10 <= n <= 19:
-		parts.append(_EL_TEENS[n - 10])
+		parts.append(teens[n - 10])
 	else:
 		if n >= 20:
 			parts.append(_EL_TENS[n // 10])
 			n %= 10
 		if n:
-			parts.append(_EL_UNITS[n])
+			parts.append(units[n])
 	return parts
 
 def _greek(n):
@@ -96,7 +104,7 @@ def _greek(n):
 		if thousands == 1:
 			parts.append("χίλια")
 		else:
-			parts.extend(_el_under_thousand(thousands))
+			parts.extend(_el_under_thousand(thousands, feminine=True))
 			parts.append("χιλιάδες")
 	if units:
 		parts.extend(_el_under_thousand(units))
@@ -137,6 +145,13 @@ def _japanese(n):
 			# ichi-man, ichi-oku etc keep their leading one
 			if g == 1 and i > 0:
 				prefix = _JA_DIGITS[1]
+			# 兆 (chou) doubles the consonant before it, as せん and ひゃく do:
+			# いっちょう, はっちょう, じゅっちょう, not いちちょう.
+			if i == 3:
+				for plain, doubled in (("いち", "いっ"), ("はち", "はっ"), ("じゅう", "じゅっ")):
+					if prefix.endswith(plain):
+						prefix = prefix[:-len(plain)] + doubled
+						break
 			groups.append(prefix + _JA_GROUPS[i])
 		n //= 10000
 		i += 1
