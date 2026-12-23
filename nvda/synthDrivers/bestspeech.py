@@ -251,6 +251,16 @@ def _plainText(text):
 		text = unicodedata.normalize("NFC", text)
 	return text.translate(_plainTextTable)
 
+# With "Allow engine commands in text" on, a well-formed command in the text reaches
+# the engine as one: "~", a letter (or the second "~" of "~~", phrase prediction), its
+# arguments and "]". Everything around it is still plain text, so a stray tilde (a
+# lone "~" garbled the classic engine) is still dropped, Russian brackets are still
+# made safe, and transliteration doesn't turn the command's Latin letters Cyrillic.
+# NVDA's built-in speech dictionary breaks every letter-to-digit boundary with a space
+# before a driver sees the text ("~r200]" arrives as "~r 200]"), so that one space is
+# accepted, and taken out again before the command goes on.
+_textCommandRe = re.compile(r"(~~?[^\s~\]]{1,16}(?:(?<=[^\W\d_]) (?=\d)[^\s~\]]{1,16})?\])")
+
 def _rusSafeBrackets(text):
 	if "`" in text:
 		text = text.replace("`", " ")
@@ -893,6 +903,9 @@ class SynthDriver(SynthDriver):
 		BooleanDriverSetting("numberProcessing", "&Number Processing", availableInSettingsRing=True, defaultVal=False),
 		BooleanDriverSetting("abbreviations", "&Abbreviations", availableInSettingsRing=True, defaultVal=True),
 		BooleanDriverSetting("phrasePrediction", "&Phrase Prediction", availableInSettingsRing=True, defaultVal=True),
+		# Off: every tilde in text is dropped, so a page can't change how it is read
+		# (see _plainTextTable). On: commands written in the text are obeyed.
+		BooleanDriverSetting("textCommands", "Allow engine &commands in text", availableInSettingsRing=False, defaultVal=False),
 		# Only offered on the languages whose engine has no Latin letters (see
 		# _get_supportedSettings and _latinEngineFor). The id is kept from when this
 		# was always English, so saved choices carry over.
@@ -908,7 +921,7 @@ class SynthDriver(SynthDriver):
 	_deadSettingsByMode = {
 		"classic": (),
 		"tilde": ("headsize", "inflection"),
-		"none": ("voice", "pitch", "inflection", "headsize", "excitation", "unvoicedVolume", "abbreviations", "phrasePrediction"),
+		"none": ("voice", "pitch", "inflection", "headsize", "excitation", "unvoicedVolume", "abbreviations", "phrasePrediction", "textCommands"),
 	}
 
 	def _currentCmdMode(self):
@@ -1022,6 +1035,7 @@ class SynthDriver(SynthDriver):
 		self.numberProcessing = False
 		self.abbreviations = True
 		self._phrasePrediction = True
+		self._textCommands = False
 		self._latinVoice = True
 		self._latinLanguage = "auto"
 		self.table = str.maketrans("\u2019", "'")
@@ -1441,6 +1455,12 @@ class SynthDriver(SynthDriver):
 	def _get_phrasePrediction(self):
 		return self._phrasePrediction
 
+	def _set_textCommands(self, val):
+		self._textCommands = bool(val)
+
+	def _get_textCommands(self):
+		return self._textCommands
+
 	def _set_latinvoice(self, val):
 		# Tolerates a value that arrives as text from a config file.
 		if isinstance(val, str):
@@ -1795,21 +1815,29 @@ class SynthDriver(SynthDriver):
 		# commands are joined in, since the commands are Latin letters too.
 		translitLang = _baseLanguage(langId) if _bst_translit.hasRules(_baseLanguage(langId)) else None
 		rusBrackets = _baseLanguage(langId) == "rus"
+		textCommands = useCommands and self._textCommands
 		for item in items:
 			if isinstance(item, str):
-				item = _plainText(item)
-				# See _rusSafeBrackets: a ")" would cut this utterance short and put the
-				# next one on the engine's default settings.
-				if rusBrackets:
-					item = _rusSafeBrackets(item)
-				spoken = spoken or bool(item.strip())
-				if translitLang:
-					item, changed = _bst_translit.transliterate(item, translitLang, spell=char_mode_on)
-					# A spelled Latin letter arrives as its letter name ("эйч" for h),
-					# which the engine's spelling mode would spell again letter by letter.
-					if changed and char_mode_on and useCommands:
-						lst.append("~n1,0]")
-				lst.append(item)
+				# Odd parts are commands the text carries (see _textCommandRe), passed on
+				# as they are; even parts are text.
+				parts = _textCommandRe.split(item) if textCommands else (item,)
+				for n, part in enumerate(parts):
+					if n % 2:
+						lst.append(part.replace(" ", ""))
+						continue
+					part = _plainText(part)
+					# See _rusSafeBrackets: a ")" would cut this utterance short and put the
+					# next one on the engine's default settings.
+					if rusBrackets:
+						part = _rusSafeBrackets(part)
+					spoken = spoken or bool(part.strip())
+					if translitLang:
+						part, changed = _bst_translit.transliterate(part, translitLang, spell=char_mode_on)
+						# A spelled Latin letter arrives as its letter name ("эйч" for h),
+						# which the engine's spelling mode would spell again letter by letter.
+						if changed and char_mode_on and useCommands:
+							lst.append("~n1,0]")
+					lst.append(part)
 				if char_mode_on:
 					if useCommands: lst.append("~n1,0]")
 					char_mode_on = False
