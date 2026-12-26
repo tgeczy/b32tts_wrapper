@@ -56,9 +56,15 @@ for value, headsize, excitation in (("3", "3", "3"), ("0", "1", "3"), (9, "1", "
 # bst_speak with text that never reaches the engine (only an inline command, which the
 # v2 chunker strips) wrote its wav header through a null pointer. In process only: the
 # helper never asks for a header.
-eng = drv._engines.get("eng") if "eng" in drv.availableBstlanguages else None
-if eng is not None and not eng.outOfProcess:
+# English is selected first: the driver keeps only a few engines, and the languages above
+# have pushed it out by now, which used to skip these checks without a word.
+eng = None
+if "eng" in drv.availableBstlanguages:
 	drv.bstlanguage = "eng"; h.settle(drv)
+	h.say(drv, ["Hello."])
+	eng = drv._engines.get("eng")
+	c(eng is not None, "the English engine is loaded for the checks below")
+if eng is not None and not eng.outOfProcess:
 	dll = eng._dll
 	# No audio means no result at all, not an empty wav that plays nothing.
 	for header in (True, False):
@@ -71,5 +77,17 @@ if eng is not None and not eng.outOfProcess:
 	head = ctypes.string_at(buf, 12) if buf else b""
 	c(buf and size.value > 1000 and head[:4] == b"RIFF" and head[8:12] == b"WAVE", "and a word after the command still gives a wav", size.value)
 	if buf: dll.bst_speech_free(buf)
+# A built-in voice puts its own "~r0]" ahead of the caller's rate. The chunker sized its
+# calls by that one, so slow dense text outgrew the ring and lost most of its audio.
+if eng is not None and not eng.outOfProcess:
+	numbers = ", ".join(str(n) for n in range(1, 35)).encode()
+	for rate in (0, -100, -200):
+		sizes = []
+		for voice in (-1, 0):
+			size = ctypes.c_long(-1)
+			buf = dll.bst_speak(eng.handle, ctypes.byref(size), numbers, voice, rate, ctypes.c_float(1.0), 0, False)
+			sizes.append(size.value)
+			if buf: dll.bst_speech_free(buf)
+		c(sizes[1] >= sizes[0] * 0.9, "a number list at rate %d is as long with a built-in voice as without" % rate, sizes)
 c(not h.log.errors, "no errors logged", h.log.errors[:1])
 drv.terminate(); c.exit()

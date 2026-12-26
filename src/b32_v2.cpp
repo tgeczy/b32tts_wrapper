@@ -161,6 +161,8 @@ static float bst_v2_rate_speed(int r) {
 #define V2_SENTENCE_PAUSE_WEIGHT 12
 #define V2_COMMA_PAUSE_WEIGHT 5
 
+// The last ~r in the prefix counts, as it does to the engine: a built-in voice brings
+// its own "~r0]" ahead of the rate the caller asked for.
 static int bst_v2_audio_budget(const wchar_t* prefix, int prefix_len) {
 	int r = 0;
 	for (int i = 0; i + 1 < prefix_len; i++) {
@@ -169,7 +171,7 @@ static int bst_v2_audio_budget(const wchar_t* prefix, int prefix_len) {
 		if (j < prefix_len && prefix[j] == L'-') { sign = -1; j++; }
 		bool digits = false;
 		while (j < prefix_len && prefix[j] >= L'0' && prefix[j] <= L'9') { val = val * 10 + (prefix[j] - L'0'); j++; digits = true; }
-		if (digits && j < prefix_len && prefix[j] == L']') { r = sign * val; break; }
+		if (digits && j < prefix_len && prefix[j] == L']') r = sign * val;
 	}
 	int budget = (int)(V2_AUDIO_BUDGET_BASE * bst_v2_rate_speed(r));
 	return budget < 48? 48 : budget;
