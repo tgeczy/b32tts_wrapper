@@ -1644,9 +1644,34 @@ class SynthDriver(SynthDriver):
 		"dut": "tot", "pol": "do", "rus": "до", "gre": "έως", "heb": "עד", "jpn": "から",
 	}
 
+	# Dots between digits. Not all are decimal points: a date is written day.month.year,
+	# and some languages group thousands with a dot ("1.250.000"). Those are matched
+	# whole, ahead of the single dot, so that their dots are never seen on their own.
+	_digitDotsRe = re.compile(
+		r"(?<!\w)(?<!\d[.,])(?P<date>(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.\d{4})(?!\w|\.\d)"
+		r"|(?<!\w)(?<!\d[.,])(?P<groups>[1-9]\d{0,2}(?:\.\d{3})+)(?!\w|\.\d)"
+		r"|(?<=\d)\.(?=\d)")
+
 	def _normalizeDecimals(self, text, langId):
-		word = self._decimalWords.get(_baseLanguage(langId), "point")
-		return re.sub(r"(?<=\d)\.(?=\d)", f" {word} ", text)
+		base = _baseLanguage(langId)
+		word = f" {self._decimalWords.get(base, 'point')} "
+		dates = base not in ("classic", "eng")
+		grouped = self._numberSeparators.get(base) == "."
+		# The engines read dates and thousands groups properly as they are written. Where
+		# digits are turned into words here instead (see _bst_numbers), the dots have to
+		# go, or each group would be read as a number of its own.
+		inWords = languages[langId][4] == "none"
+		def repl(m):
+			found = m.group(0)
+			if m.group("date") and dates:
+				return found.replace(".", " ") if inWords else found
+			if m.group("groups") and grouped:
+				# "192.168.100.200" is an IP address, "1.250.000.000" is not.
+				parts = found.split(".")
+				if len(parts) != 4 or any(int(p) > 255 or (len(p) > 1 and p[0] == "0") for p in parts):
+					return found.replace(".", "") if inWords else found
+			return found.replace(".", word)
+		return self._digitDotsRe.sub(repl, text)
 
 	def _formatNumbers(self, text, langId):
 		sep = self._numberSeparators.get(_baseLanguage(langId), ",")

@@ -609,5 +609,28 @@ def ledger():
 	c(not h.log.errors, "no errors logged", h.log.errors[:1])
 	drv.terminate(); c.exit()
 
+def f25_dotted_numbers():
+	c = h.Check("25: dots in thousands groups and dates are not decimal points")
+	drv = h.newDriver()
+	for processing in (False, True):
+		drv.numberProcessing = processing
+		run = lambda lang, text: drv._buildRun(lang, [text])[0]
+		for lang in ("ger", "dut", "ita", "spa", "por"):
+			t = run(lang, "a 1.000 b 1.250.000 c 1.250,50 d 24.12.2026.")
+			c("a 1.000 b 1.250.000 c 1.250,50 d 24.12.2026." in t, "%s: groups and dates reach the engine as written" % lang, t[-70:])
+		word = drv._decimalWords["ger"]
+		t = run("ger", "7.1 und 0.500 und 192.168.100.200 und 2026.1.4")
+		want = " und ".join(x.replace(".", " %s " % word) for x in ("7.1", "0.500", "192.168.100.200", "2026.1.4"))
+		c(want in t, "decimals, addresses and versions are still read with the decimal word", t[-110:])
+		for lang in ("fre", "rus"):
+			t = run(lang, "24.12.2026 1.000")
+			c("24.12.2026 1 %s 000" % drv._decimalWords[lang] in t, "%s: dates are kept, a dot is still a decimal point" % lang, t[-50:])
+		for lang in ("classic", "eng"):
+			t = run(lang, "1.000")
+			c("1 point 000" in t, "%s is unchanged" % lang, t[-30:])
+		c(run("gre", "1.250") == run("gre", "1250"), "Greek reads a grouped number as one number", run("gre", "1.250"))
+		c(run("pol", "24.12.2026") == run("pol", "24 12 2026"), "Polish reads a date as three numbers", run("pol", "24.12.2026"))
+	drv.terminate(); c.exit()
+
 if __name__ == "__main__":
 	globals()[sys.argv[1]]()

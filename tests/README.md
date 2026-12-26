@@ -52,6 +52,7 @@ The cases in `test_driver.py`, by name:
 - `f20_static`: low volume on the 2005 and 2006 engines is quiet, not static.
 - `f21_volume_match`: those engines at volume 100 are as loud as the classic one at 85.
 - `f24_ring`: the settings ring only lists settings the current engine has.
+- `f25_dotted_numbers`: thousands groups and dates written with dots.
 
 ## What these tests cannot tell you
 
